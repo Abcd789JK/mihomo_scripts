@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : install.sh
 # desc   : 一键安装 mihomo 内核、系统服务与管理面板并生成订阅配置
-# date   : 2026-12-18 09:50:11
+# date   : 2026-12-18 09:55:17
 # author : ChatGPT JK789
-# ver    : 2.6.24
+# ver    : 2.6.25
 # --------------------------------------------------
 
 # 与 mihomo.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.24"
+readonly SCRIPT_VERSION="2.6.25"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -786,7 +786,7 @@ check_network() {
     url_prefix=""
     if race_probe probe_url "${PROBE_TARGETS[@]}"; then
         use_cdn=false
-        log_info "网络环境正常，优先直连"
+        log_info "网络正常，优先直连"
         return 0
     fi
     use_cdn=true
@@ -857,11 +857,16 @@ measure_speed() { # $1=url
     printf '%d' "$(( got / 1024 ))"
 }
 
+# 速度显示：KB/s 换算成 MB/s
+format_speed() { # $1=KB/s
+    awk -v kb="$1" 'BEGIN { if (kb >= 1024) printf "%.1f MB/s", kb / 1024; else printf "%d KB/s", kb }'
+}
+
 # 按速度选源
 pick_fastest_source() { # $1=样本 URL（建议传真实待下载文件）
     local sample="$1" d s m best="" best_speed=0
 
-    log_info "正在测速以选择下载源..."
+    log_info "正在测速选下载源..."
     d=$(measure_speed "$sample")
 
     if (( d >= 512 )); then
@@ -869,7 +874,7 @@ pick_fastest_source() { # $1=样本 URL（建议传真实待下载文件）
         url_prefix=""
         source_decided=1
         source_decided_at="$SECONDS"
-        log_info "直连速度 ${d} KB/s，使用直连"
+        log_info "直连 $(format_speed "$d")，使用直连"
         return 0
     fi
 
@@ -893,11 +898,11 @@ pick_fastest_source() { # $1=样本 URL（建议传真实待下载文件）
     if [[ -n "$best" ]]; then
         url_prefix="$best"
         use_cdn=true
-        log_warn "直连 ${d} KB/s，${best} ${best_speed} KB/s，已切换镜像"
+        log_warn "直连 $(format_speed "$d")，镜像 $(format_speed "$best_speed")，已切换镜像"
     else
         url_prefix=""
         use_cdn=false
-        log_warn "直连 ${d} KB/s（较慢），镜像未测得更快，仍使用直连"
+        log_warn "直连 $(format_speed "$d")，镜像未更快，仍使用直连"
     fi
 }
 
@@ -1056,7 +1061,7 @@ sysctl_get() {
 
 # 开转发并持久化，accept_ra=2 保 SLAAC
 check_ip_forward() {
-    local pair key val pat persist_ok=true sysctl_dir
+    local pair key val pat persist_ok=true sysctl_dir failed=0
 
     # 持久化目录不可写降级仅本次生效
     sysctl_dir=$(dirname "$SYSCTL_FILE")
@@ -1070,13 +1075,10 @@ check_ip_forward() {
         "net.ipv6.conf.all.accept_ra=2" "net.ipv6.conf.default.accept_ra=2"; do
         key="${pair%%=*}"
         val="${pair##*=}"
-        if [[ "$(sysctl_get "$key")" == "$val" ]]; then
-            log_info "${key} 已开启"
-        elif ! sysctl -w "${key}=${val}" >/dev/null 2>&1; then
+        if [[ "$(sysctl_get "$key")" != "$val" ]] && ! sysctl -w "${key}=${val}" >/dev/null 2>&1; then
             log_warn "设置 ${key} 失败（内核不支持，或当前环境不允许修改，如非特权容器），已跳过"
+            failed=1
             continue
-        else
-            log_success "${key} 已开启"
         fi
         # 用 POSIX 字符类，避免 BusyBox grep 不识别 \s
         pat="^[[:space:]]*${key//./\\.}[[:space:]]*=[[:space:]]*${val}[[:space:]]*$"
@@ -1096,13 +1098,15 @@ check_ip_forward() {
         fi
     fi
 
+    (( failed == 0 )) && log_success "IP 转发已开启（IPv4 / IPv6）"
+
     if [[ ! -e /dev/net/tun ]]; then
         log_warn "未检测到 /dev/net/tun，TUN 模式可能不可用"
     fi
 
     # 配置中的 tun.auto-redirect 依赖 nftables，缺失时启动会直接报错
     if ! command_exists nft || ! nft list ruleset >/dev/null 2>&1; then
-        log_warn "未检测到可用的 nftables，若启动失败请将配置中的 tun.auto-redirect 改为 false"
+        log_warn "未检测到 nftables；若启动失败，把配置里的 tun.auto-redirect 改为 false"
     fi
 }
 
@@ -1113,11 +1117,11 @@ service_do() { # $1=start|stop|restart
             if [[ "$1" == "restart" ]]; then
                 systemctl daemon-reload >/dev/null 2>&1 || true
             fi
-            systemctl "$1" mihomo
+            systemctl "$1" mihomo >/dev/null 2>&1
             ;;
         openrc)
             # 关锁描述符 9 防 supervisor 占锁
-            rc-service mihomo "$1" 9>&-
+            rc-service mihomo "$1" >/dev/null 2>&1 9>&-
             ;;
         *)
             log_error "当前 init 系统不受支持"
@@ -1298,7 +1302,7 @@ verify_binary() {
         return 1
     fi
     if ! "$bin" -v >/dev/null 2>&1; then
-        log_error "二进制无法在当前架构上运行"
+        log_error "内核无法在当前架构上运行"
         return 1
     fi
 }
@@ -1406,7 +1410,7 @@ verify_checksum() { # $1=本地文件 $2=资产文件名（如 mihomo-linux-amd6
 rollback_binary() { # $1=备份路径
     local bak="$1"
     if cp -f -- "$bak" "$BIN_FILE" && chmod +x "$BIN_FILE"; then
-        log_warn "已回滚到原二进制：${bak}"
+        log_warn "已回滚到原内核：${bak}"
         return 0
     fi
     log_error "回滚失败，请手动恢复：cp -f ${bak} ${BIN_FILE} && chmod +x ${BIN_FILE}"
@@ -1433,7 +1437,7 @@ install_binary() { # $1=新二进制路径
         had_old=1
         # 备份失败就中止：没有可回滚的旧二进制时不替换，当前版本保持不动
         if ! cp -f -- "$BIN_FILE" "$bak"; then
-            log_error "备份旧二进制失败，已中止替换（当前版本未改动）"
+            log_error "备份旧内核失败，已中止替换（当前版本未改动）"
             return 1
         fi
         if service_is_active; then
@@ -1442,7 +1446,7 @@ install_binary() { # $1=新二进制路径
         service_do stop >/dev/null 2>&1 || true
     fi
     if ! mv -f -- "$src" "$BIN_FILE"; then
-        log_error "替换二进制失败"
+        log_error "替换内核失败"
         # 全新安装没有旧二进制可回滚，此时只提示失败，不打印无意义的恢复命令
         if (( had_old )); then
             rollback_binary "$bak" || true
@@ -1493,7 +1497,7 @@ fetch_mihomo_binary() { # $1=已查到的版本号（可选）
     else
         version=$(fetch_latest_version) || { log_error "获取正式版版本号失败，请检查网络"; return 1; }
     fi
-    log_info "获取内核版本：${version}，$(channel_name "$channel")"
+    log_info "内核版本：${version}"
 
     while IFS= read -r c; do
         [[ -n "$c" ]] && cands+=("$c")
@@ -1518,14 +1522,14 @@ fetch_mihomo_binary() { # $1=已查到的版本号（可选）
         log_error "amd64 已同时尝试 compatible 与普通变体，仍失败说明该版本未发布此架构资产"
         return 1
     fi
-    log_info "匹配资产：${base}.gz"
+    log_info "安装包：${base}.gz"
 
     url=$(binary_asset_url "${base}.gz")
     gz="${ROOT_DIR}/${base}.gz"
 
     pick_fastest_source "$url" || return 1
-    log_info "开始下载 mihomo ${version} 二进制..."
-    download_file "$url" "$gz" "mihomo 二进制" probe_asset || return 1
+    log_info "正在下载内核 ${version}..."
+    download_file "$url" "$gz" "内核" probe_asset || return 1
 
     if ! verify_checksum "$gz" "${base}.gz"; then
         rm -f -- "$gz"
@@ -1564,7 +1568,7 @@ download_mihomo_binary() {
     # 安装路径没有预查版本号，传空让 fetch_mihomo_binary 自己查询
     fetch_mihomo_binary "" || return 1
     install_binary "${ROOT_DIR}/${base}" || return 1
-    log_success "mihomo 二进制已就绪"
+    log_success "内核已安装"
 }
 
 # 下载并安装 systemd / OpenRC 服务文件。
@@ -1620,8 +1624,12 @@ install_service() {
         return 1
     fi
 
-    log_success "系统服务已安装：${dest}"
-    service_enable_toggle enable || log_warn "启用开机自启失败"
+    if service_enable_toggle enable; then
+        log_success "系统服务已安装并启用开机自启：${dest}"
+    else
+        log_success "系统服务已安装：${dest}"
+        log_warn "启用开机自启失败"
+    fi
 }
 
 # 装管理面板，解压前查条目防穿越/链接，失败不影响内核
@@ -1632,7 +1640,7 @@ install_webui() {
     local -a dirs=()
     local listing entry details
 
-    log_info "开始下载管理面板..."
+    log_info "正在下载管理面板..."
     download_file "$WEBUI_URL" "$zip" "管理面板" probe_asset || return 1
 
     # 查条目清单，取不到拒绝安装
@@ -1724,7 +1732,7 @@ install_manager() {
     tmp=$(mktemp /tmp/mihomo-sh.XXXXXX)
     tmp_files+=("$tmp")
 
-    log_info "开始下载管理脚本..."
+    log_info "正在下载管理脚本..."
     download_file "$SHELL_URL" "$tmp" "管理脚本" || return 1
 
     # 替换前必须校验，避免把错误页写成管理脚本
@@ -1742,7 +1750,7 @@ install_manager() {
         return 1
     fi
     hash -r 2>/dev/null || true
-    log_success "管理脚本已安装：${SHELL_FILE}"
+    log_success "管理命令已安装：mihomo（${SHELL_FILE}）"
 }
 
 # 备份配置到固定 .bak
@@ -1775,7 +1783,7 @@ count_providers() { # $1=文件，缺省为当前配置
 read_subscription() { # $1=序号
     local idx="$1" url name
     while true; do
-        read_input url "${COLOR_CYAN}请输入第 ${idx} 个机场的订阅链接: ${COLOR_RESET}"
+        read_input url "${COLOR_CYAN}请输入第 ${idx} 个机场的订阅链接： ${COLOR_RESET}"
         if [[ -z "$url" ]]; then
             log_warn "订阅链接不能为空"
             continue
@@ -1786,7 +1794,7 @@ read_subscription() { # $1=序号
         fi
         break
     done
-    read_input name "${COLOR_CYAN}请输入机场名称（留空使用默认名）: ${COLOR_RESET}"
+    read_input name "${COLOR_CYAN}请输入机场名称（留空使用默认名）： ${COLOR_RESET}"
     [[ -z "$name" ]] && name="机场${idx}"
 
     printf '  provider_%02d:\n' "$idx"
@@ -1922,11 +1930,11 @@ inject_providers() { # $1=块文件 $2=源配置 $3=输出文件
                 close(bf)
             }
         ' "$src" >"$dst"
-        log_warn "配置中既无 proxy-providers 段也无标记，已追加到文件末尾"
+        log_warn "配置里没有订阅段，已追加到文件末尾"
     fi
 
     if ! grep -Eq "$RE_PROXY_PROVIDERS" "$dst"; then
-        log_error "写入失败：结果中缺少 proxy-providers 段"
+        log_error "写入失败：配置里缺少订阅段"
         return 1
     fi
 
@@ -2010,7 +2018,7 @@ ask_secret() {
         log_info "非交互环境，面板密钥默认启用"
         return 0
     fi
-    if confirm "是否为面板启用密钥鉴权？(Y/n):" "y"; then
+    if confirm "是否设置面板密钥？[Y/n]：" "y"; then
         secret_enabled=1
     else
         secret_enabled=0
@@ -2026,21 +2034,15 @@ warn_secret_disabled() {
     # 通配监听在配置里写作 ::，展示时补回方括号，避免拼成 :::9090
     [[ "$disp" == "::" ]] && disp="[::]"
 
-    log_warn "面板未启用密钥鉴权"
+    log_warn "面板未设置密钥"
     case "$host" in
-        ""|0.0.0.0)
-            log_warn "  监听地址 ${disp}:${port}（所有 IPv4 网卡）"
-            ;;
-        "::")
-            log_warn "  监听地址 ${disp}:${port}（所有 IPv6 网卡）"
+        ""|0.0.0.0|"::")
+            log_warn "监听 ${disp}:${port}，能访问该端口的设备可直接管理 mihomo，不要暴露到公网"
             ;;
         *)
-            log_warn "  监听地址 ${disp}:${port}（仅该地址）"
+            log_warn "监听 ${disp}:${port}，能访问该地址的设备可直接管理 mihomo"
             ;;
     esac
-    log_warn "  可访问该端口的设备可能直接管理 mihomo。"
-    log_warn "  公网访问能力取决于防火墙、安全组及网络路由。"
-    log_warn "  建议启用密钥鉴权或限制访问来源。"
 }
 
 # 读面板密钥，按 YAML 引号还原
@@ -2238,7 +2240,7 @@ extract_providers() { # $1=配置文件；无该段时输出为空
     ' "$1"
 }
 
-# 交互收集机场订阅并写入配置文件；重装时保留现有订阅，不再要求重新输入。
+# 交互收集订阅并写入配置文件；重装时保留现有订阅，不再要求重新输入。
 config_mihomo() {
     local bak idx=1 ans block="" block_file base merged keep=0 old_secret=""
 
@@ -2252,7 +2254,7 @@ config_mihomo() {
         keep=$(count_providers "$CONFIG_FILE")
     fi
 
-    log_info "开始下载默认配置文件..."
+    log_info "正在下载默认配置文件..."
     base=$(mktemp "${ROOT_DIR}/.config.XXXXXX")
     tmp_files+=("$base")
     download_file "$CONFIG_URL" "$base" "默认配置" || die "配置文件下载失败"
@@ -2276,13 +2278,13 @@ config_mihomo() {
             log_error "抽取现有订阅失败（现有配置未改动）"
             return 1
         fi
-        log_success "已保留 ${keep} 个机场订阅"
+        log_success "已保留 ${keep} 个订阅"
     else
         while true; do
             block+=$(read_subscription "$idx")
             block+=$'\n'
             idx=$((idx + 1))
-            read_input ans "${COLOR_CYAN}是否继续添加订阅？回车继续，输入 n/N 结束: ${COLOR_RESET}"
+            read_input ans "${COLOR_CYAN}是否继续添加订阅？回车继续，输入 n/N 结束： ${COLOR_RESET}"
             [[ "$ans" =~ ^[nN]$ ]] && break
         done
         printf '%s' "$block" >"$block_file"
@@ -2314,19 +2316,6 @@ config_mihomo() {
     apply_config "$bak" || return 1
 
     detect_network_info
-    printf '\n'
-    hr
-    log_success "配置完成：${CONFIG_FILE}"
-    log_success "mihomo 已启动并设置为开机自启"
-    kv "面板地址" "${COLOR_GREEN}$(panel_url)${COLOR_RESET}"
-    if [[ -n "$controller_secret" ]]; then
-        kv "面板密钥" "${COLOR_GREEN}${controller_secret}${COLOR_RESET}"
-        printf '%s\n' "${COLOR_YELLOW}面板已开启鉴权，首次访问需填写该密钥${COLOR_RESET}"
-    else
-        kv "面板密钥" "${COLOR_YELLOW}未启用（面板无鉴权）${COLOR_RESET}"
-    fi
-    printf '%s\n' "${COLOR_YELLOW}注意：mixed-port 7890 不受密钥保护，建议用防火墙限制来源${COLOR_RESET}"
-    hr
 }
 
 # 跳过订阅也落地可用配置
@@ -2381,17 +2370,7 @@ install_default_config_only() {
     fi
 
     detect_network_info
-    printf '\n'
-    hr
-    log_success "已使用默认配置启动（尚未添加机场订阅）"
-    kv "面板地址" "${COLOR_GREEN}$(panel_url)${COLOR_RESET}"
-    if [[ -n "$controller_secret" ]]; then
-        kv "面板密钥" "${COLOR_GREEN}${controller_secret}${COLOR_RESET}"
-    else
-        kv "面板密钥" "${COLOR_YELLOW}未启用（面板无鉴权）${COLOR_RESET}"
-    fi
-    kv "下一步" "执行 ${COLOR_GREEN}mihomo${COLOR_RESET} → 配置管理 → 添加机场订阅"
-    hr
+    log_success "已使用默认配置启动（尚未添加订阅）"
     return 0
 }
 
@@ -2401,15 +2380,15 @@ prepare_dirs() {
         log_warn "检测到已存在的安装目录：${ROOT_DIR}"
         local bak ans=""
         if ! is_interactive; then
-            log_info "非交互环境，继续覆盖安装（现有机场订阅将保留，配置会先备份）"
+            log_info "非交互环境，继续覆盖安装（现有订阅将保留，配置会先备份）"
         else
-            read_input ans "${COLOR_CYAN}继续将覆盖安装，是否继续？(y/N): ${COLOR_RESET}"
+            read_input ans "${COLOR_CYAN}继续将覆盖安装，是否继续？[y/N]： ${COLOR_RESET}"
             case "$ans" in
                 [Yy]*) ;;
                 *) log_info "已取消安装"; exit 0 ;;
             esac
 
-            read_input ans "${COLOR_CYAN}是否保留现有订阅与配置（保留会先备份，不保留将直接覆盖）？(Y/n): ${COLOR_RESET}"
+            read_input ans "${COLOR_CYAN}是否保留现有订阅与配置（保留会先备份，不保留将直接覆盖）？[Y/n]： ${COLOR_RESET}"
             case "$ans" in
                 [Nn]*) keep_existing=0 ;;
                 *)     keep_existing=1 ;;
@@ -2434,15 +2413,15 @@ install_mihomo() {
     step "检测系统环境"
     detect_distro
     require_downloader
-    log_info "系统: ${distro}    包管理器: ${pkg_mgr}    init: ${init_sys}"
+    log_info "系统：${distro}    包管理器：${pkg_mgr}    init：${init_sys}"
 
-    step "检测网络连通性"
+    step "检测网络"
     check_network
 
     step "安装运行依赖"
     install_dependencies
 
-    step "检查 IP 转发"
+    step "检测 IP 转发"
     check_ip_forward
 
     step "检测系统架构"
@@ -2463,20 +2442,22 @@ install_mihomo() {
     install_manager || die "管理脚本安装失败"
 
     step "写入配置"
+    local has_subscription=1
     if (( keep_existing )) && (( $(count_providers "$CONFIG_FILE" 2>/dev/null || printf '0') > 0 )); then
-        log_info "检测到已有机场订阅，将保留并刷新默认配置"
+        log_info "检测到已有订阅，将保留并刷新默认配置"
         config_mihomo || die "配置写入失败，请检查上方错误输出"
     else
-        printf '%s\n' "${COLOR_GREEN}y${COLOR_RESET}  下载默认配置并添加机场订阅"
-        printf '%s\n' "${COLOR_GREEN}n${COLOR_RESET}  仅安装默认配置，稍后再添加订阅"
+        printf '%s\n' "${COLOR_GREEN}y${COLOR_RESET}  现在添加订阅"
+        printf '%s\n' "${COLOR_GREEN}n${COLOR_RESET}  暂不添加，仅装默认配置"
 
         local ans="y"
         if is_interactive; then
-            read_input ans "请选择 [y/n，默认 y]: "
+            read_input ans "${COLOR_CYAN}是否现在添加订阅？[Y/n]： ${COLOR_RESET}"
         else
             # 非交互默认只装默认配置
             ans="n"
-            log_info "非交互环境，仅安装默认配置（订阅请在安装后用 mihomo 菜单 10 添加）"
+            has_subscription=0
+            log_info "非交互环境，仅装默认配置（安装后用 mihomo 菜单 10 添加订阅）"
         fi
         ans=${ans:-y}
         case "$ans" in
@@ -2484,7 +2465,8 @@ install_mihomo() {
                 config_mihomo || die "配置写入失败，请检查上方错误输出"
                 ;;
             *)
-                log_warn "已跳过订阅配置，仅安装默认配置"
+                has_subscription=0
+                log_info "已跳过添加订阅，仅装默认配置"
                 if ! install_default_config_only; then
                     log_error "默认配置安装失败，安装未完成（安装器已保留，可修复后重试）"
                     log_info "也可以手动准备配置放到 ${CONFIG_FILE}，再执行 mihomo 菜单 6 重启服务"
@@ -2501,12 +2483,16 @@ install_mihomo() {
     kv "面板地址" "${COLOR_GREEN}$(panel_url)${COLOR_RESET}"
     if [[ -n "$controller_secret" ]]; then
         kv "面板密钥" "${COLOR_GREEN}${controller_secret}${COLOR_RESET}"
+        printf '%s\n' "${COLOR_YELLOW}首次打开面板需填写该密钥${COLOR_RESET}"
     else
-        kv "面板密钥" "${COLOR_YELLOW}未启用（面板无鉴权）${COLOR_RESET}"
+        kv "面板密钥" "${COLOR_YELLOW}未设置${COLOR_RESET}"
+    fi
+    printf '%s\n' "${COLOR_YELLOW}注意：mixed-port 7890 不受密钥保护，建议用防火墙限制来源${COLOR_RESET}"
+    if (( has_subscription == 0 )); then
+        kv "下一步" "执行 ${COLOR_GREEN}mihomo${COLOR_RESET} → 配置管理 → 添加订阅"
     fi
     hr
-    printf '%s\n' "${COLOR_CYAN}后续操作${COLOR_RESET}"
-    cmd_row "mihomo"  "进入交互管理菜单（安装、更新、卸载、配置）"
+    cmd_row "mihomo"  "管理命令（安装、更新、卸载、配置）"
     hr
 
     # 成功横幅后才删自身
@@ -2627,7 +2613,7 @@ choose_channel() {
     hr
 
     local answer=""
-    read_input answer "请输入选项 [${default_choice}]: "
+    read_input answer "${COLOR_CYAN}请输入选项 [${default_choice}]： ${COLOR_RESET}"
     answer=${answer//[[:space:]]/}
     case "$answer" in
         2|a|A|alpha|Alpha)   channel="alpha" ;;

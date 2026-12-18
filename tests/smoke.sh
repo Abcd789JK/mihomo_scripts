@@ -328,7 +328,7 @@ else
 fi
 
 # 非交互安装无法输入订阅：分支内必须是 ans="n"，否则 read 遇 EOF 会 exit 130 中断安装。
-if grep -q 'ans="n"' <<<"$(grep -B3 '非交互环境，仅安装默认配置' "${ROOT_DIR}/install.sh")"; then
+if grep -q 'ans="n"' <<<"$(grep -B3 '非交互环境，仅装默认配置' "${ROOT_DIR}/install.sh")"; then
     ok '非交互安装默认只装默认配置（ans="n"）'
 else
     bad '非交互安装仍可能进入订阅输入（未见 ans="n"）'

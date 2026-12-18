@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : mihomo.sh
 # desc   : mihomo 内核与订阅配置的交互式管理脚本
-# date   : 2026-12-18 09:50:11
+# date   : 2026-12-18 09:55:17
 # author : ChatGPT JK789
-# ver    : 2.6.24
+# ver    : 2.6.25
 # --------------------------------------------------
 
 # 与 install.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.24"
+readonly SCRIPT_VERSION="2.6.25"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -39,8 +39,8 @@ umask 077
 # 脚本元数据：页头显示的名称、作者与使用说明统一从这里取值。
 readonly SCRIPT_NAME="mihomo 管理脚本"
 readonly SCRIPT_AUTHOR="ChatGPT JK789"
-readonly USAGE_NOTE_1="更新内核不影响配置；覆盖安装会保留订阅与面板密钥"
-readonly USAGE_NOTE_2="添加订阅请用「配置管理」，勿直接编辑配置文件"
+readonly USAGE_NOTE_1="更新内核不影响配置；重装时可选择保留订阅与面板密钥"
+readonly USAGE_NOTE_2="订阅在「配置管理」里增删改，不要直接改配置文件"
 
 readonly ROOT_DIR="/root/mihomo"
 readonly CONFIG_FILE="${ROOT_DIR}/config.yaml"
@@ -431,11 +431,11 @@ service_do() { # $1=start|stop|restart
             if [[ "$1" == "restart" ]]; then
                 systemctl daemon-reload >/dev/null 2>&1 || true
             fi
-            systemctl "$1" mihomo
+            systemctl "$1" mihomo >/dev/null 2>&1
             ;;
         openrc)
             # 关锁描述符 9 防 supervisor 占锁
-            rc-service mihomo "$1" 9>&-
+            rc-service mihomo "$1" >/dev/null 2>&1 9>&-
             ;;
         *)
             log_error "当前 init 系统不受支持"
@@ -691,7 +691,7 @@ check_network() {
     url_prefix=""
     if race_probe probe_url "${PROBE_TARGETS[@]}"; then
         use_cdn=false
-        log_info "网络环境正常，优先直连"
+        log_info "网络正常，优先直连"
         return 0
     fi
     use_cdn=true
@@ -762,11 +762,16 @@ measure_speed() { # $1=url
     printf '%d' "$(( got / 1024 ))"
 }
 
+# 速度显示：KB/s 换算成 MB/s
+format_speed() { # $1=KB/s
+    awk -v kb="$1" 'BEGIN { if (kb >= 1024) printf "%.1f MB/s", kb / 1024; else printf "%d KB/s", kb }'
+}
+
 # 按速度选源
 pick_fastest_source() { # $1=样本 URL（建议传真实待下载文件）
     local sample="$1" d s m best="" best_speed=0
 
-    log_info "正在测速以选择下载源..."
+    log_info "正在测速选下载源..."
     d=$(measure_speed "$sample")
 
     if (( d >= 512 )); then
@@ -774,7 +779,7 @@ pick_fastest_source() { # $1=样本 URL（建议传真实待下载文件）
         url_prefix=""
         source_decided=1
         source_decided_at="$SECONDS"
-        log_info "直连速度 ${d} KB/s，使用直连"
+        log_info "直连 $(format_speed "$d")，使用直连"
         return 0
     fi
 
@@ -798,11 +803,11 @@ pick_fastest_source() { # $1=样本 URL（建议传真实待下载文件）
     if [[ -n "$best" ]]; then
         url_prefix="$best"
         use_cdn=true
-        log_warn "直连 ${d} KB/s，${best} ${best_speed} KB/s，已切换镜像"
+        log_warn "直连 $(format_speed "$d")，镜像 $(format_speed "$best_speed")，已切换镜像"
     else
         url_prefix=""
         use_cdn=false
-        log_warn "直连 ${d} KB/s（较慢），镜像未测得更快，仍使用直连"
+        log_warn "直连 $(format_speed "$d")，镜像未更快，仍使用直连"
     fi
 }
 
@@ -1030,7 +1035,7 @@ verify_binary() {
         return 1
     fi
     if ! "$bin" -v >/dev/null 2>&1; then
-        log_error "二进制无法在当前架构上运行"
+        log_error "内核无法在当前架构上运行"
         return 1
     fi
 }
@@ -1285,19 +1290,19 @@ show_status() {
         kv "内核通道" "${COLOR_GRAY}${kernel_chan}${COLOR_RESET}"
     fi
     # 脚本版本不在此展示：菜单页头（print_header）已显示一次。
-    kv "脚本更新时间" "$update_time"
+    kv "脚本日期" "$update_time"
     hr
 
     # 网络访问
     if [[ -n "$ipv4" ]]; then
-        kv "本机IPv4" "$ipv4"
+        kv "本机 IPv4" "$ipv4"
     else
-        kv "本机IPv4" "${COLOR_GRAY}无${COLOR_RESET}"
+        kv "本机 IPv4" "${COLOR_GRAY}无${COLOR_RESET}"
     fi
     if [[ -n "${ipv6:-}" ]]; then
-        kv "本机IPv6" "$ipv6"
+        kv "本机 IPv6" "$ipv6"
     else
-        kv "本机IPv6" "${COLOR_GRAY}无${COLOR_RESET}"
+        kv "本机 IPv6" "${COLOR_GRAY}无${COLOR_RESET}"
     fi
     if [[ -f "$CONFIG_FILE" ]]; then
         # 面板地址标签仍为青色（kv 统一），URL 本身用亮青色以便阅读；正常字重，不加粗、不加下划线
@@ -1386,7 +1391,7 @@ ask_secret() {
         log_info "非交互环境，面板密钥默认启用"
         return 0
     fi
-    if confirm "是否为面板启用密钥鉴权？(Y/n):" "y"; then
+    if confirm "是否设置面板密钥？[Y/n]：" "y"; then
         secret_enabled=1
     else
         secret_enabled=0
@@ -1402,21 +1407,15 @@ warn_secret_disabled() {
     # 通配监听在配置里写作 ::，展示时补回方括号，避免拼成 :::9090
     [[ "$disp" == "::" ]] && disp="[::]"
 
-    log_warn "面板未启用密钥鉴权"
+    log_warn "面板未设置密钥"
     case "$host" in
-        ""|0.0.0.0)
-            log_warn "  监听地址 ${disp}:${port}（所有 IPv4 网卡）"
-            ;;
-        "::")
-            log_warn "  监听地址 ${disp}:${port}（所有 IPv6 网卡）"
+        ""|0.0.0.0|"::")
+            log_warn "监听 ${disp}:${port}，能访问该端口的设备可直接管理 mihomo，不要暴露到公网"
             ;;
         *)
-            log_warn "  监听地址 ${disp}:${port}（仅该地址）"
+            log_warn "监听 ${disp}:${port}，能访问该地址的设备可直接管理 mihomo"
             ;;
     esac
-    log_warn "  可访问该端口的设备可能直接管理 mihomo。"
-    log_warn "  公网访问能力取决于防火墙、安全组及网络路由。"
-    log_warn "  建议启用密钥鉴权或限制访问来源。"
 }
 
 # 移除配置中的 secret 行，用于禁用与重新生成。
@@ -1796,7 +1795,7 @@ commit_config() { # $1=新文件 $2=备份路径 $3=描述
 read_subscription() { # $1=序号
     local idx="$1" url name
     while true; do
-        read_input url "${COLOR_CYAN}请输入第 ${idx} 个机场的订阅链接: ${COLOR_RESET}"
+        read_input url "${COLOR_CYAN}请输入第 ${idx} 个机场的订阅链接： ${COLOR_RESET}"
         if [[ -z "$url" ]]; then
             log_warn "订阅链接不能为空"
             continue
@@ -1807,7 +1806,7 @@ read_subscription() { # $1=序号
         fi
         break
     done
-    read_input name "${COLOR_CYAN}请输入机场名称（留空使用默认名）: ${COLOR_RESET}"
+    read_input name "${COLOR_CYAN}请输入机场名称（留空使用默认名）： ${COLOR_RESET}"
     [[ -z "$name" ]] && name="机场${idx}"
 
     printf '  provider_%02d:\n' "$idx"
@@ -1933,11 +1932,11 @@ inject_providers() { # $1=块文件 $2=源配置 $3=输出文件
                 close(bf)
             }
         ' "$src" >"$dst"
-        log_warn "配置中既无 proxy-providers 段也无标记，已追加到文件末尾"
+        log_warn "配置里没有订阅段，已追加到文件末尾"
     fi
 
     if ! grep -Eq "$RE_PROXY_PROVIDERS" "$dst"; then
-        log_error "写入失败：结果中缺少 proxy-providers 段"
+        log_error "写入失败：配置里缺少订阅段"
         return 1
     fi
 
@@ -1962,7 +1961,7 @@ inject_providers() { # $1=块文件 $2=源配置 $3=输出文件
     return 0
 }
 
-# 交互新增一个或多个机场订阅。
+# 交互新增一个或多个订阅。
 add_provider() {
     check_installation || return 1
     if [[ ! -f "$CONFIG_FILE" ]]; then
@@ -1980,7 +1979,7 @@ add_provider() {
         block+=$(read_subscription "$idx")
         block+=$'\n'
         idx=$((idx + 1))
-        read_input ans "${COLOR_CYAN}是否继续添加？回车继续，输入 n/N 结束: ${COLOR_RESET}"
+        read_input ans "${COLOR_CYAN}是否继续添加？回车继续，输入 n/N 结束： ${COLOR_RESET}"
         [[ "$ans" =~ ^[nN]$ ]] && break
     done
 
@@ -2009,13 +2008,13 @@ modify_provider() {
     bak=$(backup_config) || return 1
 
     while true; do
-        read_input url "${COLOR_CYAN}新的订阅链接: ${COLOR_RESET}"
+        read_input url "${COLOR_CYAN}新的订阅链接： ${COLOR_RESET}"
         if grep -Eq '^https?://[^[:space:]"]+$' <<<"$url"; then
             break
         fi
         log_warn "订阅链接格式不正确"
     done
-    read_input name "${COLOR_CYAN}新的机场名称（留空保留原名）: ${COLOR_RESET}"
+    read_input name "${COLOR_CYAN}新的机场名称（留空保留原名）： ${COLOR_RESET}"
 
     tmp=$(mktemp "${ROOT_DIR}/.config.XXXXXX")
     tmp_files+=("$tmp")
@@ -2111,7 +2110,7 @@ select_provider() { # $1=动作词（修改/删除），用于提示语
     printf '\n'
 
     while true; do
-        read_input num "${COLOR_CYAN}请输入要$1的编号（如 01）: ${COLOR_RESET}"
+        read_input num "${COLOR_CYAN}请输入要$1的编号（如 01）： ${COLOR_RESET}"
         num=${num#provider_}
         num=${num%:}
         if ! provider_num_valid "$num"; then
@@ -2179,7 +2178,7 @@ delete_provider() {
     tmp_files+=("$tmp2")
     if has_provider_refs "$tmp"; then
         # 有外部引用时不重编号，保留编号空档以维持引用有效
-        log_warn "配置中存在 provider 编号引用（如 use:），跳过重编号"
+        log_warn "配置里有订阅编号引用（如 use:），跳过重编号"
         cp -f -- "$tmp" "$tmp2" || { log_error "写入失败：无法生成临时文件"; return 1; }
     else
         awk -v re_pp="$RE_PROXY_PROVIDERS" '
@@ -2195,7 +2194,7 @@ delete_provider() {
     fi
 
     if ! grep -Eq "$RE_PROXY_PROVIDERS" "$tmp2"; then
-        log_error "写入失败：结果中缺少 proxy-providers 段，已中止"
+        log_error "写入失败：配置里缺少订阅段，已中止"
         return 1
     fi
     if [[ "$(count_providers "$tmp2")" -ne "$((total - 1))" ]]; then
@@ -2210,7 +2209,7 @@ delete_provider() {
 # 用默认配置覆盖当前配置并重建订阅。
 reset_config() {
     check_installation || return 1
-    if ! confirm "重置将用默认配置覆盖当前配置（已自动备份），确认？(y/N):" "n"; then
+    if ! confirm "重置将用默认配置覆盖当前配置（已自动备份），确认？[y/N]：" "n"; then
         log_warn "已取消重置"
         return 0
     fi
@@ -2243,7 +2242,7 @@ reset_config() {
         block+=$(read_subscription "$idx")
         block+=$'\n'
         idx=$((idx + 1))
-        read_input ans "${COLOR_CYAN}是否继续添加？回车继续，输入 n/N 结束: ${COLOR_RESET}"
+        read_input ans "${COLOR_CYAN}是否继续添加？回车继续，输入 n/N 结束： ${COLOR_RESET}"
         [[ "$ans" =~ ^[nN]$ ]] && break
     done
 
@@ -2279,7 +2278,7 @@ reset_config() {
     if [[ -n "$controller_secret" ]]; then
         kv "面板密钥" "${COLOR_GREEN}${controller_secret}${COLOR_RESET}"
     else
-        kv "面板密钥" "${COLOR_YELLOW}未启用（面板无鉴权）${COLOR_RESET}"
+        kv "面板密钥" "${COLOR_YELLOW}未设置${COLOR_RESET}"
     fi
     printf '%s\n' "${COLOR_YELLOW}注意：mixed-port 7890 不受密钥保护，建议用防火墙限制来源${COLOR_RESET}"
     hreq
@@ -2309,7 +2308,7 @@ secret_set() { # $1=on|off|reset
         off)
             strip_controller_secret "$tmp" || return 1
             bak=$(backup_config) || return 1
-            commit_config "$tmp" "$bak" "禁用面板密钥" || return 1
+            commit_config "$tmp" "$bak" "移除面板密钥" || return 1
             warn_secret_disabled
             ;;
         *)
@@ -2328,18 +2327,18 @@ manage_secret() {
     printf '\n'
     hreq
     if [[ -n "$cur" ]]; then
-        kv "面板密钥" "${COLOR_GREEN}已启用  ${cur}${COLOR_RESET}"
+        kv "面板密钥" "${COLOR_GREEN}已设置  ${cur}${COLOR_RESET}"
     else
-        kv "面板密钥" "${COLOR_YELLOW}未启用（面板无鉴权）${COLOR_RESET}"
+        kv "面板密钥" "${COLOR_YELLOW}未设置${COLOR_RESET}"
     fi
     kv "面板地址" "${COLOR_GREEN}$(panel_url)${COLOR_RESET}"
     hr
-    printf '%s\n' "${COLOR_GREEN}1${COLOR_RESET}. 启用并生成新密钥"
-    printf '%s\n' "${COLOR_GREEN}2${COLOR_RESET}. 禁用（移除密钥）"
+    printf '%s\n' "${COLOR_GREEN}1${COLOR_RESET}. 生成新密钥"
+    printf '%s\n' "${COLOR_GREEN}2${COLOR_RESET}. 移除密钥"
     printf '%s\n' "${COLOR_GREEN}3${COLOR_RESET}. 重新生成密钥"
     hr
 
-    read_input choice "${COLOR_CYAN}请输入选项 (1/2/3): ${COLOR_RESET}"
+    read_input choice "${COLOR_CYAN}请输入选项 [1/2/3]： ${COLOR_RESET}"
     case "$choice" in
         1) secret_set on ;;
         2) secret_set off ;;
@@ -2357,15 +2356,15 @@ config_menu() {
     printf '%s\n' "2. 订阅不能全部删除，至少保留一个"
     printf '%s\n' "3. 所有写操作前自动备份配置${COLOR_RESET}"
     hr
-    printf '%s\n' "${COLOR_GREEN}1${COLOR_RESET}. 新增机场订阅"
-    printf '%s\n' "${COLOR_GREEN}2${COLOR_RESET}. 修改机场订阅"
-    printf '%s\n' "${COLOR_GREEN}3${COLOR_RESET}. 删除机场订阅"
+    printf '%s\n' "${COLOR_GREEN}1${COLOR_RESET}. 新增订阅"
+    printf '%s\n' "${COLOR_GREEN}2${COLOR_RESET}. 修改订阅"
+    printf '%s\n' "${COLOR_GREEN}3${COLOR_RESET}. 删除订阅"
     printf '%s\n' "${COLOR_GREEN}4${COLOR_RESET}. 重置配置文件"
-    printf '%s\n' "${COLOR_GREEN}5${COLOR_RESET}. 面板密钥（启用/禁用/更换）"
+    printf '%s\n' "${COLOR_GREEN}5${COLOR_RESET}. 面板密钥（设置/移除/更换）"
     hr
 
     local choice=""
-    read_input choice "${COLOR_CYAN}输入选项数字: ${COLOR_RESET}"
+    read_input choice "${COLOR_CYAN}输入选项数字： ${COLOR_RESET}"
     case "$choice" in
         1) add_provider     ;;
         2) modify_provider  ;;
@@ -2383,7 +2382,7 @@ reinstall_mihomo() {
     local old="${ROOT_DIR}.old" tmp
     if [[ -d "$ROOT_DIR" ]]; then
         log_warn "检测到已存在的安装：${ROOT_DIR}"
-        if ! confirm "重新安装将覆盖程序目录（服务会短暂中断），下一步可选择是否保留并备份现有配置，是否继续？(y/N):" "n"; then
+        if ! confirm "重新安装将覆盖程序目录（服务会短暂中断），下一步可选择是否保留并备份现有配置，是否继续？[y/N]：" "n"; then
             log_warn "已取消安装"
             return 0
         fi
@@ -2465,7 +2464,7 @@ fetch_mihomo_binary() { # $1=已查到的版本号（可选）
     else
         version=$(fetch_latest_version) || { log_error "获取正式版版本号失败，请检查网络"; return 1; }
     fi
-    log_info "获取内核版本：${version}，$(channel_name "$channel")"
+    log_info "内核版本：${version}"
 
     while IFS= read -r c; do
         [[ -n "$c" ]] && cands+=("$c")
@@ -2490,14 +2489,14 @@ fetch_mihomo_binary() { # $1=已查到的版本号（可选）
         log_error "amd64 已同时尝试 compatible 与普通变体，仍失败说明该版本未发布此架构资产"
         return 1
     fi
-    log_info "匹配资产：${base}.gz"
+    log_info "安装包：${base}.gz"
 
     url=$(binary_asset_url "${base}.gz")
     gz="${ROOT_DIR}/${base}.gz"
 
     pick_fastest_source "$url" || return 1
-    log_info "开始下载 mihomo ${version} 二进制..."
-    download_file "$url" "$gz" "mihomo 二进制" probe_asset || return 1
+    log_info "正在下载内核 ${version}..."
+    download_file "$url" "$gz" "内核" probe_asset || return 1
 
     if ! verify_checksum "$gz" "${base}.gz"; then
         rm -f -- "$gz"
@@ -2535,7 +2534,7 @@ fetch_mihomo_binary() { # $1=已查到的版本号（可选）
 rollback_binary() { # $1=备份路径
     local bak="$1"
     if cp -f -- "$bak" "$BIN_FILE" && chmod +x "$BIN_FILE"; then
-        log_warn "已回滚到原二进制：${bak}"
+        log_warn "已回滚到原内核：${bak}"
         return 0
     fi
     log_error "回滚失败，请手动恢复：cp -f ${bak} ${BIN_FILE} && chmod +x ${BIN_FILE}"
@@ -2564,14 +2563,14 @@ download_and_install() { # $1=alpha|stable $2=已查到的版本号（可选）
 
     # 备份→停服→替换→启动→写版本记录，失败回滚
     bak="${BIN_FILE}.bak"
-    cp -f -- "$BIN_FILE" "$bak" || { log_error "备份现有二进制失败"; return 1; }
+    cp -f -- "$BIN_FILE" "$bak" || { log_error "备份现有内核失败"; return 1; }
     # 记住更新前状态：原本停止的服务更新后保持停止，不擅自拉起
     if [[ "$init_sys" != "unknown" ]] && service_is_active; then
         was_running=1
     fi
     service_do stop >/dev/null 2>&1 || true
     if ! mv -f -- "${ROOT_DIR}/${base}" "$BIN_FILE"; then
-        log_error "替换二进制失败"
+        log_error "替换内核失败"
         rollback_binary "$bak" || true
         if (( was_running )); then
             service_do start >/dev/null 2>&1 || true
@@ -2701,7 +2700,7 @@ update_mihomo() {
             log_info "检测到不同版本：${latest}（当前 ${current}）"
             ;;
     esac
-    if ! confirm "是否升级到该版本？(y/N):" "n"; then
+    if ! confirm "是否升级到该版本？[y/N]：" "n"; then
         log_warn "已取消升级"
         return 0
     fi
@@ -2726,7 +2725,7 @@ switch_version() {
     printf '%s\n' "${COLOR_GREEN}2${COLOR_RESET}. 测试版（alpha）"
     hr
 
-    read_input choice "${COLOR_CYAN}请输入选项 (1/2): ${COLOR_RESET}"
+    read_input choice "${COLOR_CYAN}请输入选项 [1/2]： ${COLOR_RESET}"
     case "$choice" in
         1)
             if [[ "$channel" == "stable" ]]; then
@@ -2804,14 +2803,14 @@ uninstall_mihomo() {
         log_warn "未检测到任何 mihomo 残留，无需卸载"
         return 0
     fi
-    log_error "警告：卸载将删除 ${ROOT_DIR} 下全部内容（含配置文件与订阅）"
-    if ! confirm "确认卸载 mihomo？(y/N):" "n"; then
+    log_warn "卸载将删除 ${ROOT_DIR} 下全部内容（含配置文件与订阅）"
+    if ! confirm "确认卸载 mihomo？[y/N]：" "n"; then
         log_warn "已取消卸载"
         return 0
     fi
     # 卸载先问是否保留订阅，默认不保留
     local keep_config="n" keep_path
-    if [[ -f "$CONFIG_FILE" ]] && confirm "是否保留订阅配置文件？(y/N):" "n"; then
+    if [[ -f "$CONFIG_FILE" ]] && confirm "是否保留订阅配置？[y/N]：" "n"; then
         keep_config="y"
     fi
 
@@ -3106,7 +3105,7 @@ update_shell() {
         log_info "已锁定远端提交：${pinned_commit}"
     else
         source_url="$SHELL_URL"
-        log_warn "无法锁定远端提交（GitHub 不可达），改用分支地址下载，本次制品不可复现"
+        log_warn "无法锁定远端提交（GitHub 不可达），改用分支地址下载"
     fi
 
     if ! download_file "$source_url" "$candidate_file" "管理脚本"; then
@@ -3116,19 +3115,19 @@ update_shell() {
 
     # 候选文件属于不可信输入：只做静态检查，绝不 source、eval 或执行它。
     if ! bash -n "$candidate_file" 2>/dev/null; then
-        log_error "候选脚本语法校验失败，更新取消"
+        log_error "下载的脚本语法校验失败，更新取消"
         return 1
     fi
     if ! remote_version="$(extract_script_version "$candidate_file")"; then
-        log_error "候选脚本缺少唯一且格式正确的 SCRIPT_VERSION 声明，更新取消"
+        log_error "下载的脚本版本信息不完整，更新取消"
         return 1
     fi
     if ! header_version="$(extract_header_version "$candidate_file")"; then
-        log_error "候选脚本缺少文件头 ver 字段，更新取消"
+        log_error "下载的脚本版本信息不完整，更新取消"
         return 1
     fi
     if [[ "$header_version" != "$remote_version" ]]; then
-        log_error "候选脚本版本元数据不一致（头部 ${header_version}，常量 ${remote_version}），更新取消"
+        log_error "下载的脚本版本信息对不上（头部 ${header_version}，常量 ${remote_version}），更新取消"
         return 1
     fi
 
@@ -3148,7 +3147,7 @@ update_shell() {
     esac
 
     log_info "发现新版本：${remote_version}（当前 ${SCRIPT_VERSION}）"
-    if ! confirm "是否更新管理脚本？(y/N):" "n"; then
+    if ! confirm "是否更新管理脚本？[y/N]：" "n"; then
         log_warn "已取消更新"
         return 0
     fi
@@ -3244,7 +3243,7 @@ menu() {
         show_status
         hreq
 
-        read_input input "${COLOR_CYAN}请选择操作: ${COLOR_RESET}"
+        read_input input "${COLOR_CYAN}请选择操作： ${COLOR_RESET}"
         case "$input" in
             1)  reinstall_mihomo        || true ;;
             2)  update_mihomo           || true ;;
