@@ -69,7 +69,7 @@ Alpine 先补 Bash 和下载器：
 apk add --no-cache bash curl
 ```
 
-其余依赖安装器自己装：`unzip`、`gzip`、`jq`、`nftables`、`ca-certificates`，按需补 `tzdata`（openSUSE 叫 `timezone`）和 `iproute2`（自带 `ip` 不支持 `-o` 时才装）。Arch 例外：不自动装，缺依赖时中止并提示手动 `pacman -Syu`。包管理器没识别出来会跳过这步并提示，自己确认这几样都在。
+其余依赖安装器自己装：`unzip`、`gzip`、`jq`、`nftables`、`ca-certificates`，按需补 `tzdata`（openSUSE 叫 `timezone`）和 `iproute2`（自带 `ip` 不支持 `-o` 时才装）。Arch 例外：不自动装，缺必需工具时中止并提示手动 `pacman -Syu`，只缺可选依赖则警告后继续。包管理器没识别出来会跳过这步并提示，自己确认这几样都在。
 
 OpenRC 系统（Alpine）靠 syslog 存内核日志，syslog 服务得在运行：`rc-service syslog status` 确认，没启用就 `rc-update add syslog boot && rc-service syslog start`。`logread` 报找不到缓冲区时，日志在 `/var/log/messages` 文件里，或把 `/etc/conf.d/syslog` 的 `SYSLOGD_OPTS` 改为 `"-t -C128"` 后重启 syslog。systemd 由 journald 管，不用准备。
 
@@ -135,9 +135,9 @@ bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/Abcd789
 
 重跑安装命令、或菜单 **1 安装 mihomo** 重装，都是同一套安装器原地覆盖，订阅不用重新输入。
 
-交互模式先问「继续将覆盖安装」和「是否保留现有订阅与配置」：
+交互模式先问「继续将覆盖安装」和「是否保留现有订阅与密钥」：
 
-- 选保留：`config.yaml` 先备份为 `config.yaml.bak`，**只保留订阅段**（`proxy-providers`）和面板密钥，其余恢复默认。过程中仍问是否设置面板密钥，沿用原密钥，选不设置就移除。
+- 选保留：`config.yaml` 先备份为 `config.yaml.bak`，**只保留订阅段**（`proxy-providers`）和面板密钥，其余恢复默认；订阅改过名（不是 `provider_01` 这类）或键写法不规范时会在改系统之前中止，不会静默覆盖。过程中仍问是否设置面板密钥，沿用原密钥，选不设置就移除。
 - 选不保留：按全新安装直接覆盖，不生成备份。
 - 自定义的端口、DNS、规则、代理组都不会保留。舍不得就另外存一份 `config.yaml`。
 

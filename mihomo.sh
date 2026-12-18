@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : mihomo.sh
 # desc   : mihomo 内核与订阅配置的交互式管理脚本
-# date   : 2026-12-18 20:58:55
+# date   : 2026-12-18 21:09:27
 # author : ChatGPT JK789
-# ver    : 2.6.28
+# ver    : 2.6.29
 # --------------------------------------------------
 
 # 与 install.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.28"
+readonly SCRIPT_VERSION="2.6.29"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -103,6 +103,7 @@ provider_total=0       # select_provider 统计到的订阅总数
 provider_num=""        # select_provider 选中的订阅编号
 provider_target=""     # select_provider 选中的 provider 键名（如 provider_02:）
 tmp_files=()
+active_job_pids=()  # 竞速探测子进程登记：信号退出时 cleanup 据此清理，不留孤儿
 lock_held_dir=""       # 本进程创建（或 exec 接管）的目录锁路径，cleanup 时删除；借用父进程锁时为空
 
 # 颜色常量默认空，setup_colors 初始化
@@ -194,7 +195,7 @@ cleanup() {
 
     for temp_path in "${tmp_files[@]}"; do
         [[ -n "$temp_path" && -e "$temp_path" ]] || continue
-        rm -rf -- "$temp_path"
+        rm -rf -- "$temp_path" 2>/dev/null || true
     done
     if [[ -n "${lock_held_dir:-}" ]]; then
         rm -f -- "${lock_held_dir}/pid" 2>/dev/null || true
@@ -414,8 +415,8 @@ detect_distro() {
 
 # init 系统识别：systemd 优先，其次 OpenRC；都识别不到时降级处理。
 detect_init() {
-    if [[ -d /run/systemd/system ]] \
-        || { command_exists systemctl && [[ -d /etc/systemd/system ]]; }; then
+    # 只认正在运行的 systemd：容器里装了 systemd 包不等于 PID 1 是它
+    if [[ -d /run/systemd/system ]]; then
         init_sys="systemd"
     elif command_exists rc-service && command_exists rc-update; then
         init_sys="openrc"
@@ -477,6 +478,26 @@ service_is_active() {
         openrc)
             [[ -f /run/mihomo.pid ]] && pid=$(cat /run/mihomo.pid 2>/dev/null || true)
             [[ -n "$pid" && -d "/proc/${pid}" ]]
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# 原本在跑或正在启动（crash-loop 的 activating 也算，防自动拉起新内核）
+service_was_running() {
+    local state=""
+    case "$init_sys" in
+        systemd)
+            state=$(systemctl is-active mihomo 2>/dev/null || true)
+            case "$state" in
+                active|activating|reloading) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        openrc)
+            service_is_active
             ;;
         *)
             return 1
@@ -704,9 +725,10 @@ resolve_url() { # $1=url $2=探测函数 $3=排除的源前缀（重试时传刚
     local url="$1" probe="${2:-probe_url}" exclude="${3:-}" m
     local -a cands=() prefixes=() ordered=()
     resolved_url=""
-    # 复用选源结论，失败换源更新
+    # 复用选源结论，失败换源更新；exclude=__direct__ 表示排除直连
     if (( source_decided && SECONDS - source_decided_at < 600 )) \
-        && [[ -z "$exclude" || "$url_prefix" != "$exclude" ]]; then
+        && [[ -z "$exclude" || ( "$exclude" != "__direct__" && "$url_prefix" != "$exclude" ) \
+            || ( "$exclude" == "__direct__" && -n "$url_prefix" ) ]]; then
         if [[ -n "$url_prefix" ]]; then
             resolved_url="${url_prefix}/${url}"
         else
@@ -721,6 +743,7 @@ resolve_url() { # $1=url $2=探测函数 $3=排除的源前缀（重试时传刚
     fi
     for m in "${ordered[@]}"; do
         [[ -n "$exclude" && "$m" == "$exclude" ]] && continue
+        [[ "$exclude" == "__direct__" && -z "$m" ]] && continue
         if [[ -n "$m" ]]; then
             cands+=("${m}/${url}")
         else
@@ -996,7 +1019,7 @@ fetch_alpha_version() { # --fail + 格式校验；失败时排除刚失败的源
         fi
         # 排除刚失败的源再试：内容层坏源探测仍成功，不排除会重选同源
         if (( attempt == 1 )); then
-            exclude="$failed_prefix"
+            exclude="${failed_prefix:-__direct__}"
             source_decided=0
             continue
         fi
@@ -1114,12 +1137,9 @@ verify_checksum() { # $1=本地文件 $2=资产文件名（如 mihomo-linux-amd6
             [[ -n "$expect" ]] && break
             # 校验取不到换源重试
             if (( attempt == 1 )); then
-                if (( source_decided )); then
-                    exclude="$url_prefix"
-                    source_decided=0
-                else
-                    exclude="$failed_prefix"
-                fi
+                # 首试固定直连，失败就排除直连改走镜像
+                exclude="__direct__"
+                source_decided=0
                 sums=""
                 continue
             fi
@@ -1381,6 +1401,19 @@ service_action() { # $1=start|stop|restart|enable|disable
     fi
 }
 
+# 停服并确认进程真的退出，换内核/回滚前用
+stop_service_confirmed() {
+    local i
+    service_do stop >/dev/null 2>&1 || true
+    for ((i = 0; i < 25; i++)); do
+        if ! service_is_active && ! mihomo_process_running; then
+            return 0
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    ! service_is_active && ! mihomo_process_running
+}
+
 # 按 init 系统给出统一的日志查看命令，供启动失败提示复用。
 log_view_cmd() {
     case "$init_sys" in
@@ -1428,11 +1461,41 @@ warn_secret_disabled() {
 strip_controller_secret() { # $1=配置文件
     local f="$1" tmp
     [[ -f "$f" ]] || return 1
+    reject_variant_keys "$f" || return 1
     tmp=$(mktemp "${ROOT_DIR}/.secret.XXXXXX")
     tmp_files+=("$tmp")
     awk '!/^secret:/' "$f" >"$tmp" || return 1
     mv -f -- "$tmp" "$f" || return 1
     controller_secret=""
+}
+
+# 非规范键写法脚本读不准，写配置前拦下防重复键
+reject_variant_keys() { # $1=配置文件
+    local f="$1" q=$'\x27' secret_keys provider_keys
+    [[ -f "$f" ]] || return 0
+    secret_keys=$(grep -Ec "^[[:space:]]{0,1}[\"${q}]?secret[\"${q}]?[[:space:]]*:" "$f" || true)
+    if (( secret_keys > 1 )); then
+        log_error "配置里有多个 secret 键，请手动删到只剩一个后重试"
+        return 1
+    fi
+    if (( secret_keys == 1 )) && ! grep -Eq '^secret:' "$f"; then
+        log_error "配置里 secret 键写法不规范（带空格/引号/缩进），脚本无法安全处理，请改成顶格 secret: 后重试"
+        return 1
+    fi
+    if grep -Eq '^secret:[[:space:]]*[|>][+-]?[[:space:]]*(#.*)?$' "$f"; then
+        log_error "配置里 secret 是块标量写法，脚本无法安全处理，请改成 secret: \"值\" 后重试"
+        return 1
+    fi
+    provider_keys=$(grep -Ec "^[[:space:]]{0,1}[\"${q}]?proxy-providers[\"${q}]?[[:space:]]*:" "$f" || true)
+    if (( provider_keys > 1 )); then
+        log_error "配置里有多个 proxy-providers 键，请手动删到只剩一个后重试"
+        return 1
+    fi
+    if (( provider_keys == 1 )) && ! grep -Eq "$RE_PROXY_PROVIDERS" "$f"; then
+        log_error "配置里 proxy-providers 键写法不规范（流式/带空格/引号/缩进），脚本无法安全处理，请改成顶格 proxy-providers: 块写法后重试"
+        return 1
+    fi
+    return 0
 }
 
 # 读面板密钥，按 YAML 引号还原
@@ -1498,6 +1561,7 @@ read_controller_secret() { # $1=配置文件
 # 注入密钥，已有非空保留
 ensure_controller_secret() { # $1=配置文件 $2=沿用旧密钥（可选），输出最终密钥
     local f="$1" reuse="${2:-}" cur new tmp q
+    reject_variant_keys "$f" || return 1
     q=$'\x27'
 
     cur=$(read_controller_secret "$f")
@@ -1740,8 +1804,8 @@ rollback_config() { # $1=备份路径
 }
 
 # 校验 + 重启 + 失败回滚。
-apply_config() { # $1=备份路径
-    local bak="${1:-}"
+apply_config() { # $1=备份路径 $2=preserve 时服务原本停止就不拉起
+    local bak="${1:-}" mode="${2:-restart}" was_running=0
     if ! config_test "$CONFIG_FILE"; then
         log_error "配置校验未通过"
         if [[ -n "$bak" && -f "$bak" ]]; then
@@ -1754,6 +1818,12 @@ apply_config() { # $1=备份路径
     if [[ "$init_sys" == "unknown" ]]; then
         log_warn "未识别 init 系统，跳过服务重启"
         log_warn "请手动重启使配置生效：${BIN_FILE} -d ${ROOT_DIR}"
+        return 0
+    fi
+
+    service_was_running && was_running=1
+    if [[ "$mode" == "preserve" ]] && (( ! was_running )); then
+        log_success "配置已写入，服务原本处于停止状态，已保持停止"
         return 0
     fi
 
@@ -1790,7 +1860,7 @@ commit_config() { # $1=新文件 $2=备份路径 $3=描述
         log_error "${desc}失败：无法写入配置"
         return 1
     fi
-    if ! apply_config "$bak"; then
+    if ! apply_config "$bak" preserve; then
         log_error "${desc}失败"
         return 1
     fi
@@ -1827,6 +1897,7 @@ read_subscription() { # $1=序号
 # 写 provider 块，带数量校验；传文件路径不用 stdin
 inject_providers() { # $1=块文件 $2=源配置 $3=输出文件
     local block_file="$1" src="$2" dst="$3" before after dup
+    reject_variant_keys "$src" || return 1
 
     if [[ ! -s "$block_file" ]]; then
         log_error "没有可写入的订阅内容"
@@ -2312,6 +2383,11 @@ secret_set() { # $1=on|off|reset
             kv "面板密钥" "${COLOR_GREEN}${controller_secret}${COLOR_RESET}"
             ;;
         off)
+            if [[ -z "$(read_controller_secret "$CONFIG_FILE")" ]]; then
+                reject_variant_keys "$CONFIG_FILE" || return 1
+                log_info "面板密钥原本就未设置，无需移除"
+                return 0
+            fi
             strip_controller_secret "$tmp" || return 1
             bak=$(backup_config) || return 1
             commit_config "$tmp" "$bak" "移除面板密钥" || return 1
@@ -2539,7 +2615,7 @@ fetch_mihomo_binary() { # $1=已查到的版本号（可选）
 # 更新内核，失败回滚并给手动恢复命令
 rollback_binary() { # $1=备份路径
     local bak="$1"
-    if cp -f -- "$bak" "$BIN_FILE" && chmod +x "$BIN_FILE"; then
+    if atomic_install "$bak" "$BIN_FILE" 755; then
         log_warn "已回滚到原内核：${bak}"
         return 0
     fi
@@ -2559,36 +2635,58 @@ write_version_file() { # $1=版本号
     mv -f -- "$tmp" "$VERSION_FILE" 2>/dev/null
 }
 
+# 更新失败回滚：停服确认 → 恢复旧内核 → 原本在跑则拉起并确认
+rollback_update() { # $1=备份路径 $2=原本是否在跑
+    local bak="$1" was_running="$2"
+    if (( was_running )); then
+        if ! stop_service_confirmed; then
+            log_error "服务未能停止，未回滚内核，请手动处理：cp -f ${bak} ${BIN_FILE}"
+            return 1
+        fi
+    fi
+    rollback_binary "$bak" || return 1
+    if (( was_running )); then
+        if ! service_do start >/dev/null 2>&1 || ! wait_active 10; then
+            log_error "回滚后服务未恢复运行，请查看日志：$(log_view_cmd)"
+            return 1
+        fi
+        log_warn "已恢复旧内核并启动服务"
+    fi
+}
+
 download_and_install() { # $1=alpha|stable $2=已查到的版本号（可选）
-    local bak was_running=0
+    local bak was_running=0 proc_rc=0
 
     channel="$1"
     detect_arch || return 1
     check_network
     fetch_mihomo_binary "${2:-}" || return 1
 
-    # 备份→停服→替换→启动→写版本记录，失败回滚
+    # 备份→停服确认→替换→启动→写版本记录，失败回滚
     bak="${BIN_FILE}.bak"
     cp -f -- "$BIN_FILE" "$bak" || { log_error "备份现有内核失败"; return 1; }
     # 记住更新前状态：原本停止的服务更新后保持停止，不擅自拉起
-    if [[ "$init_sys" != "unknown" ]] && service_is_active; then
+    if [[ "$init_sys" != "unknown" ]] && service_was_running; then
         was_running=1
+        if ! stop_service_confirmed; then
+            log_error "服务未能停止，已中止更新（当前版本未改动）"
+            return 1
+        fi
+    else
+        mihomo_process_running || proc_rc=$?
+        if (( proc_rc == 0 )); then
+            log_error "检测到手动运行的 mihomo 进程，请先停止后再更新（当前版本未改动）"
+            return 1
+        fi
     fi
-    service_do stop >/dev/null 2>&1 || true
     if ! mv -f -- "${ROOT_DIR}/${base}" "$BIN_FILE"; then
         log_error "替换内核失败"
-        rollback_binary "$bak" || true
-        if (( was_running )); then
-            service_do start >/dev/null 2>&1 || true
-        fi
+        rollback_update "$bak" "$was_running" || true
         return 1
     fi
     if ! chmod +x "$BIN_FILE"; then
         log_error "设置可执行权限失败：${BIN_FILE}，正在回滚"
-        rollback_binary "$bak" || true
-        if (( was_running )); then
-            service_do start >/dev/null 2>&1 || true
-        fi
+        rollback_update "$bak" "$was_running" || true
         return 1
     fi
 
@@ -2596,7 +2694,7 @@ download_and_install() { # $1=alpha|stable $2=已查到的版本号（可选）
     if [[ "$init_sys" == "unknown" ]]; then
         if ! write_version_file "$version"; then
             log_error "写入版本记录失败：${VERSION_FILE}，正在回滚"
-            rollback_binary "$bak" || true
+            rollback_update "$bak" "$was_running" || true
             return 1
         fi
         log_warn "未识别 init 系统，跳过服务重启；请手动重启以生效"
@@ -2608,7 +2706,7 @@ download_and_install() { # $1=alpha|stable $2=已查到的版本号（可选）
     if (( ! was_running )); then
         if ! write_version_file "$version"; then
             log_error "写入版本记录失败：${VERSION_FILE}，正在回滚"
-            rollback_binary "$bak" || true
+            rollback_update "$bak" "$was_running" || true
             return 1
         fi
         log_success "更新完成，当前版本：${version}（$(channel_name "$channel")）"
@@ -2618,22 +2716,18 @@ download_and_install() { # $1=alpha|stable $2=已查到的版本号（可选）
 
     if ! service_do start; then
         log_error "新版本启动失败，正在回滚"
-        rollback_binary "$bak" || true
-        service_do start >/dev/null 2>&1 || true
+        rollback_update "$bak" "$was_running" || true
         return 1
     fi
     if ! wait_active 10; then
         log_error "新版本未正常运行，正在回滚"
-        rollback_binary "$bak" || true
-        service_do start >/dev/null 2>&1 || true
+        rollback_update "$bak" "$was_running" || true
         return 1
     fi
 
     if ! write_version_file "$version"; then
         log_error "写入版本记录失败：${VERSION_FILE}，正在回滚"
-        service_do stop >/dev/null 2>&1 || true
-        rollback_binary "$bak" || true
-        service_do start >/dev/null 2>&1 || true
+        rollback_update "$bak" "$was_running" || true
         return 1
     fi
     log_success "更新完成，当前版本：${version}（$(channel_name "$channel")）"

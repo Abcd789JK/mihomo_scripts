@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : install.sh
 # desc   : 一键安装 mihomo 内核、系统服务与管理面板并生成订阅配置
-# date   : 2026-12-18 20:58:55
+# date   : 2026-12-18 21:09:27
 # author : ChatGPT JK789
-# ver    : 2.6.28
+# ver    : 2.6.29
 # --------------------------------------------------
 
 # 与 mihomo.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.28"
+readonly SCRIPT_VERSION="2.6.29"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -92,7 +92,10 @@ source_decided_at=-600 # 选源结论时刻（SECONDS），超过 10 分钟重�
 network_info_at=-60    # detect_network_info 上次执行时刻（SECONDS），10 秒内复用
 controller_secret=""   # 面板密钥，安装时本地生成并写入配置
 secret_enabled=1       # 是否启用面板密钥：1=启用 0=禁用（由 ask_secret 决定）
-keep_existing=1        # 覆盖安装是否保留现有订阅与配置：1=保留并备份 0=不保留不备份（由 prepare_dirs 决定）
+keep_existing=1        # 覆盖安装是否保留现有订阅与密钥：1=保留并备份 0=不保留不备份（由 prepare_dirs 决定）
+kernel_had_old=0       # 覆盖安装前是否有旧内核（失败回滚用）
+kernel_was_running=0   # 覆盖安装前服务是否在跑（失败回滚用）
+prev_version=""        # 覆盖安装前的版本记录（失败回滚用）
 tmp_files=()
 active_job_pids=()  # 竞速探测子进程登记：信号退出时 cleanup 据此清理，不留孤儿
 lock_held_dir=""       # 本进程创建（或 exec 接管）的目录锁路径，cleanup 时删除；借用父进程锁时为空
@@ -185,7 +188,7 @@ cleanup() {
 
     for temp_path in "${tmp_files[@]}"; do
         [[ -n "$temp_path" && -e "$temp_path" ]] || continue
-        rm -rf -- "$temp_path"
+        rm -rf -- "$temp_path" 2>/dev/null || true
     done
     if [[ -n "${lock_held_dir:-}" ]]; then
         rm -f -- "${lock_held_dir}/pid" 2>/dev/null || true
@@ -471,8 +474,8 @@ detect_distro() {
 
 # init 系统识别：systemd 优先，其次 OpenRC；都识别不到时降级处理。
 detect_init() {
-    if [[ -d /run/systemd/system ]] \
-        || { command_exists systemctl && [[ -d /etc/systemd/system ]]; }; then
+    # 只认正在运行的 systemd：容器里装了 systemd 包不等于 PID 1 是它
+    if [[ -d /run/systemd/system ]]; then
         init_sys="systemd"
     elif command_exists rc-service && command_exists rc-update; then
         init_sys="openrc"
@@ -563,13 +566,57 @@ pkg_name_for() { # $1=命令
     esac
 }
 
+# 装 nftables：只用 nft 命令，不让 nftables.service 被顺带启用启动（默认配置会 flush 现有规则）
+install_nftables() {
+    local state="" rc=0
+    # 服务正在运行说明用户在用它，正常装；没运行就先 mask，装完按原状态恢复
+    if [[ "$init_sys" == "systemd" ]] && command_exists systemctl \
+        && ! systemctl is-active --quiet nftables 2>/dev/null; then
+        state=$(systemctl is-enabled nftables 2>/dev/null || true)
+        if [[ "$state" == "masked" ]]; then
+            pkg_install nftables || rc=1
+            return "$rc"
+        fi
+        if ! systemctl mask nftables >/dev/null 2>&1; then
+            log_warn "无法临时屏蔽 nftables.service，跳过 nftables 安装（防规则被清）"
+            return 1
+        fi
+        # 子 shell trap 保证中断时也恢复原状态，不留 masked
+        (
+            trap 'systemctl unmask nftables >/dev/null 2>&1 || true
+                  systemctl stop nftables >/dev/null 2>&1 || true' EXIT
+            pkg_install nftables
+        ) || rc=1
+        if [[ "$state" == "enabled" ]]; then
+            systemctl enable nftables >/dev/null 2>&1 || true
+        else
+            systemctl disable nftables >/dev/null 2>&1 || true
+        fi
+        return "$rc"
+    fi
+    pkg_install nftables || rc=1
+    return "$rc"
+}
+
 # 只装缺失依赖；必需工具装不上中止，flock/pgrep/nft 只警告；Arch 不部分升级
 install_dependencies() {
-    local -a want_pkgs=() batch_pkgs=() miss=()
+    local -a want_pkgs=() batch_pkgs=() miss=() required_missing=()
     local t tz_pkg="" nft_missing=false
 
     for t in unzip gzip jq flock pgrep; do
         command_exists "$t" || want_pkgs+=("$(pkg_name_for "$t")")
+    done
+    # Alpine 的 unzip 是 BusyBox 版，不支持 -Z 清单检查，装真 unzip
+    if [[ "$pkg_mgr" == "apk" ]] && grep -qi busybox <<<"$(unzip -v 2>&1 || true)"; then
+        [[ " ${want_pkgs[*]} " == *" unzip "* ]] || want_pkgs+=("unzip")
+    fi
+    # 无下载器时自动装 curl，不让用户手工补
+    if ! command_exists curl && ! command_exists wget; then
+        want_pkgs+=("curl")
+        required_missing+=("curl")
+    fi
+    for t in unzip gzip jq; do
+        command_exists "$t" || required_missing+=("$t")
     done
     # 证书包不是命令：以证书文件是否存在为准
     [[ -f /etc/ssl/certs/ca-certificates.crt ]] || want_pkgs+=("ca-certificates")
@@ -595,9 +642,12 @@ install_dependencies() {
     if [[ "$pkg_mgr" == "none" ]]; then
         log_warn "跳过依赖安装（未识别的包管理器），缺失：${want_pkgs[*]}"
     elif [[ "$pkg_mgr" == "pacman" ]]; then
-        # Arch 不自动 -Syu，中止提示
-        log_error "缺少依赖：${want_pkgs[*]}"
-        die "Arch 请先完整升级再装依赖：pacman -Syu ${want_pkgs[*]}，然后重新运行安装脚本"
+        # Arch 不自动 -Syu：必需工具缺失才中止，可选依赖缺失只警告继续
+        if (( ${#required_missing[@]} )); then
+            log_error "缺少必需依赖：${required_missing[*]}"
+            die "Arch 请先完整升级再装依赖：pacman -Syu ${want_pkgs[*]}，然后重新运行安装脚本"
+        fi
+        log_warn "Arch 缺少可选依赖：${want_pkgs[*]}，已跳过（nftables 缺失时 tun.auto-redirect 可能无法启动）"
     else
         # 全新系统或刚建的容器软件包列表可能是空的，先更新一次，否则 unzip、jq 会装不上
         if [[ "$pkg_mgr" == "apt" ]]; then
@@ -609,15 +659,21 @@ install_dependencies() {
             pkg_install "${batch_pkgs[@]}" || log_warn "部分依赖安装失败，下面逐项校验"
         fi
         if [[ "$nft_missing" == true ]]; then
-            pkg_install nftables || log_warn "nftables 安装失败，tun.auto-redirect 可能无法启动"
+            install_nftables || log_warn "nftables 安装失败，tun.auto-redirect 可能无法启动"
         fi
     fi
 
     for t in unzip gzip jq; do
         command_exists "$t" || miss+=("$t")
     done
+    if ! command_exists curl && ! command_exists wget; then
+        miss+=("curl/wget")
+    fi
     if (( ${#miss[@]} )); then
-        die "缺少必要工具：${miss[*]}，请手动安装后重试（尚未改动系统配置）"
+        die "缺少必要工具：${miss[*]}，请手动安装后重试"
+    fi
+    if [[ "$pkg_mgr" == "apk" ]] && grep -qi busybox <<<"$(unzip -v 2>&1 || true)"; then
+        log_warn "unzip 仍是 BusyBox 版，管理面板可能装不上（不影响内核）"
     fi
     command_exists flock || log_warn "未检测到 flock，运行锁将退化为目录锁（功能不受影响）"
     command_exists pgrep || log_warn "未检测到 pgrep，进程检查将使用 /proc 兜底"
@@ -810,9 +866,10 @@ resolve_url() { # $1=url $2=探测函数 $3=排除的源前缀（重试时传刚
     local url="$1" probe="${2:-probe_url}" exclude="${3:-}" m
     local -a cands=() prefixes=() ordered=()
     resolved_url=""
-    # 复用选源结论，失败换源更新
+    # 复用选源结论，失败换源更新；exclude=__direct__ 表示排除直连
     if (( source_decided && SECONDS - source_decided_at < 600 )) \
-        && [[ -z "$exclude" || "$url_prefix" != "$exclude" ]]; then
+        && [[ -z "$exclude" || ( "$exclude" != "__direct__" && "$url_prefix" != "$exclude" ) \
+            || ( "$exclude" == "__direct__" && -n "$url_prefix" ) ]]; then
         if [[ -n "$url_prefix" ]]; then
             resolved_url="${url_prefix}/${url}"
         else
@@ -827,6 +884,7 @@ resolve_url() { # $1=url $2=探测函数 $3=排除的源前缀（重试时传刚
     fi
     for m in "${ordered[@]}"; do
         [[ -n "$exclude" && "$m" == "$exclude" ]] && continue
+        [[ "$exclude" == "__direct__" && -z "$m" ]] && continue
         if [[ -n "$m" ]]; then
             cands+=("${m}/${url}")
         else
@@ -1192,6 +1250,26 @@ service_is_active() {
     esac
 }
 
+# 原本在跑或正在启动（crash-loop 的 activating 也算，防自动拉起新内核）
+service_was_running() {
+    local state=""
+    case "$init_sys" in
+        systemd)
+            state=$(systemctl is-active mihomo 2>/dev/null || true)
+            case "$state" in
+                active|activating|reloading) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        openrc)
+            service_is_active
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 # 轮询等服务运行，连续 10 次才算稳定
 wait_active() { # $1=最多等待秒数，默认 10
     local i ok=0 need=10 limit="${1:-10}" checks
@@ -1208,6 +1286,38 @@ wait_active() { # $1=最多等待秒数，默认 10
         sleep 0.2 2>/dev/null || sleep 1
     done
     return 1
+}
+
+# 判断内核进程是否运行（0 在/1 不在/2 无法判断）
+mihomo_process_running() {
+    local d exe
+    if [[ -d /proc ]]; then
+        for d in /proc/[0-9]*; do
+            exe=$(readlink "${d}/exe" 2>/dev/null) || continue
+            if [[ "$exe" == "$BIN_FILE" || "$exe" == "${BIN_FILE} (deleted)" ]]; then
+                return 0
+            fi
+        done
+        return 1
+    fi
+    if command_exists pgrep; then
+        pgrep -f "^${BIN_FILE}( |$)" >/dev/null 2>&1
+        return $?
+    fi
+    return 2
+}
+
+# 停服并确认进程真的退出，换内核/回滚前用
+stop_service_confirmed() {
+    local i
+    service_do stop >/dev/null 2>&1 || true
+    for ((i = 0; i < 25; i++)); do
+        if ! service_is_active && ! mihomo_process_running; then
+            return 0
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    ! service_is_active && ! mihomo_process_running
 }
 
 # 按 init 系统给出统一的日志查看命令，供启动失败提示复用。
@@ -1246,7 +1356,7 @@ fetch_alpha_version() { # --fail + 格式校验；失败时排除刚失败的源
         fi
         # 排除刚失败的源再试：内容层坏源探测仍成功，不排除会重选同源
         if (( attempt == 1 )); then
-            exclude="$failed_prefix"
+            exclude="${failed_prefix:-__direct__}"
             source_decided=0
             continue
         fi
@@ -1392,12 +1502,9 @@ verify_checksum() { # $1=本地文件 $2=资产文件名（如 mihomo-linux-amd6
             [[ -n "$expect" ]] && break
             # 校验取不到换源重试
             if (( attempt == 1 )); then
-                if (( source_decided )); then
-                    exclude="$url_prefix"
-                    source_decided=0
-                else
-                    exclude="$failed_prefix"
-                fi
+                # 首试固定直连，失败就排除直连改走镜像
+                exclude="__direct__"
+                source_decided=0
                 sums=""
                 continue
             fi
@@ -1432,7 +1539,7 @@ verify_checksum() { # $1=本地文件 $2=资产文件名（如 mihomo-linux-amd6
 # 回滚二进制，失败给手动恢复命令
 rollback_binary() { # $1=备份路径
     local bak="$1"
-    if cp -f -- "$bak" "$BIN_FILE" && chmod +x "$BIN_FILE"; then
+    if atomic_install "$bak" "$BIN_FILE" 755; then
         log_warn "已回滚到原内核：${bak}"
         return 0
     fi
@@ -1454,27 +1561,39 @@ write_version_file() { # $1=版本号
 
 # 安装二进制，带旧版本备份、失败回滚，以及"原来在跑就重新拉起"。
 install_binary() { # $1=新二进制路径
-    local src="$1" bak="${BIN_FILE}.bak" was_running=0 had_old=0
+    local src="$1" bak="${BIN_FILE}.bak" was_running=0 had_old=0 proc_rc=0
 
     if [[ -f "$BIN_FILE" ]]; then
         had_old=1
+        kernel_had_old=1
+        prev_version=$(cat "$VERSION_FILE" 2>/dev/null || true)
+        prev_version="${prev_version//[[:space:]]/}"
         # 备份失败就中止：没有可回滚的旧二进制时不替换，当前版本保持不动
         if ! cp -f -- "$BIN_FILE" "$bak"; then
             log_error "备份旧内核失败，已中止替换（当前版本未改动）"
             return 1
         fi
-        if service_is_active; then
+        if [[ "$init_sys" != "unknown" ]] && service_was_running; then
             was_running=1
+            kernel_was_running=1
+            if ! stop_service_confirmed; then
+                log_error "旧服务未能停止，已中止替换内核（当前版本未改动）"
+                return 1
+            fi
+        else
+            mihomo_process_running || proc_rc=$?
+            if (( proc_rc == 0 )); then
+                log_error "检测到手动运行的 mihomo 进程，请先停止后再安装（当前版本未改动）"
+                return 1
+            fi
         fi
-        service_do stop >/dev/null 2>&1 || true
     fi
     if ! mv -f -- "$src" "$BIN_FILE"; then
         log_error "替换内核失败"
-        # 全新安装没有旧二进制可回滚，此时只提示失败，不打印无意义的恢复命令
         if (( had_old )); then
             rollback_binary "$bak" || true
-            if (( was_running )); then
-                service_do start >/dev/null 2>&1 || true
+            if (( was_running )) && service_do start >/dev/null 2>&1; then
+                wait_active 10 || log_error "回滚后服务未恢复运行，请查看日志：$(log_view_cmd)"
             fi
         fi
         return 1
@@ -1483,8 +1602,8 @@ install_binary() { # $1=新二进制路径
         log_error "设置可执行权限失败：${BIN_FILE}"
         if (( had_old )); then
             rollback_binary "$bak" || true
-            if (( was_running )); then
-                service_do start >/dev/null 2>&1 || true
+            if (( was_running )) && service_do start >/dev/null 2>&1; then
+                wait_active 10 || log_error "回滚后服务未恢复运行，请查看日志：$(log_view_cmd)"
             fi
         fi
         return 1
@@ -1494,8 +1613,8 @@ install_binary() { # $1=新二进制路径
         log_error "写入版本记录失败：${VERSION_FILE}"
         if (( had_old )); then
             rollback_binary "$bak" || true
-            if (( was_running )); then
-                service_do start >/dev/null 2>&1 || true
+            if (( was_running )) && service_do start >/dev/null 2>&1; then
+                wait_active 10 || log_error "回滚后服务未恢复运行，请查看日志：$(log_view_cmd)"
             fi
         fi
         return 1
@@ -1666,10 +1785,8 @@ install_webui() {
     log_info "正在下载管理面板..."
     download_file "$WEBUI_URL" "$zip" "管理面板" probe_asset || return 1
 
-    # 查条目清单，取不到拒绝安装
-    if ! listing=$(unzip -Z1 "$zip" 2>/dev/null); then
-        listing=$(unzip -l "$zip" 2>/dev/null | awk 'NR > 3 && NF >= 4 { print $4 }') || listing=""
-    fi
+    # 查条目清单，取不到拒绝安装（BusyBox unzip 不支持 -Z，依赖阶段已装真 unzip）
+    listing=$(unzip -Z1 "$zip" 2>/dev/null) || true
     if [[ -z "$listing" ]]; then
         rm -f -- "$zip"
         log_error "面板压缩包无法读取条目清单，已放弃安装"
@@ -1685,9 +1802,14 @@ install_webui() {
         esac
     done <<<"$listing"
     details=$(unzip -Z -l "$zip" 2>/dev/null) || true
-    # 解压总大小上限防 zip 炸弹：面板正常几 MB，200MB 已是宽放
+    if [[ -z "$details" ]]; then
+        rm -f -- "$zip"
+        log_error "面板压缩包无法读取条目详情，已放弃安装"
+        return 1
+    fi
+    # 解压总大小上限防 zip 炸弹：面板正常几 MB，200MB 已是宽放；$4 是解压后大小
     local total_size
-    total_size=$(awk '$1 ~ /^[0-9]+$/ && $NF !~ /files$/ { sum += $1 } END { print sum + 0 }' <<<"$details")
+    total_size=$(awk '$1 ~ /^[dl-][rwxstST-]{9}$/ { sum += $4 } END { print sum + 0 }' <<<"$details")
     if [[ "$total_size" =~ ^[0-9]+$ ]] && (( total_size > 209715200 )); then
         rm -f -- "$zip"
         log_error "面板压缩包解压后过大（${total_size} 字节），已放弃安装"
@@ -1842,6 +1964,7 @@ config_test() { # $1=配置文件
 # 写 provider 块，带数量校验；传文件路径不用 stdin
 inject_providers() { # $1=块文件 $2=源配置 $3=输出文件
     local block_file="$1" src="$2" dst="$3" before after dup
+    reject_variant_keys "$src" || return 1
 
     if [[ ! -s "$block_file" ]]; then
         log_error "没有可写入的订阅内容"
@@ -1994,8 +2117,8 @@ rollback_config() { # $1=备份路径
 }
 
 # 校验 + 重启 + 失败回滚。
-apply_config() { # $1=备份路径
-    local bak="${1:-}"
+apply_config() { # $1=备份路径 $2=preserve 时服务原本停止就不拉起
+    local bak="${1:-}" mode="${2:-restart}" was_running=0
     if ! config_test "$CONFIG_FILE"; then
         log_error "配置校验未通过"
         if [[ -n "$bak" && -f "$bak" ]]; then
@@ -2008,6 +2131,12 @@ apply_config() { # $1=备份路径
     if [[ "$init_sys" == "unknown" ]]; then
         log_warn "未识别 init 系统，跳过服务重启"
         log_warn "请手动重启使配置生效：${BIN_FILE} -d ${ROOT_DIR}"
+        return 0
+    fi
+
+    service_was_running && was_running=1
+    if [[ "$mode" == "preserve" ]] && (( ! was_running )); then
+        log_success "配置已写入，服务原本处于停止状态，已保持停止"
         return 0
     fi
 
@@ -2066,6 +2195,35 @@ warn_secret_disabled() {
             log_warn "监听 ${disp}:${port}，能访问该地址的设备可直接管理 mihomo"
             ;;
     esac
+}
+
+# 非规范键写法脚本读不准，写配置前拦下防重复键
+reject_variant_keys() { # $1=配置文件
+    local f="$1" q=$'\x27' secret_keys provider_keys
+    [[ -f "$f" ]] || return 0
+    secret_keys=$(grep -Ec "^[[:space:]]{0,1}[\"${q}]?secret[\"${q}]?[[:space:]]*:" "$f" || true)
+    if (( secret_keys > 1 )); then
+        log_error "配置里有多个 secret 键，请手动删到只剩一个后重试"
+        return 1
+    fi
+    if (( secret_keys == 1 )) && ! grep -Eq '^secret:' "$f"; then
+        log_error "配置里 secret 键写法不规范（带空格/引号/缩进），脚本无法安全处理，请改成顶格 secret: 后重试"
+        return 1
+    fi
+    if grep -Eq '^secret:[[:space:]]*[|>][+-]?[[:space:]]*(#.*)?$' "$f"; then
+        log_error "配置里 secret 是块标量写法，脚本无法安全处理，请改成 secret: \"值\" 后重试"
+        return 1
+    fi
+    provider_keys=$(grep -Ec "^[[:space:]]{0,1}[\"${q}]?proxy-providers[\"${q}]?[[:space:]]*:" "$f" || true)
+    if (( provider_keys > 1 )); then
+        log_error "配置里有多个 proxy-providers 键，请手动删到只剩一个后重试"
+        return 1
+    fi
+    if (( provider_keys == 1 )) && ! grep -Eq "$RE_PROXY_PROVIDERS" "$f"; then
+        log_error "配置里 proxy-providers 键写法不规范（流式/带空格/引号/缩进），脚本无法安全处理，请改成顶格 proxy-providers: 块写法后重试"
+        return 1
+    fi
+    return 0
 }
 
 # 读面板密钥，按 YAML 引号还原
@@ -2131,6 +2289,7 @@ read_controller_secret() { # $1=配置文件
 # 注入密钥，已有非空保留
 ensure_controller_secret() { # $1=配置文件 $2=沿用旧密钥（可选），输出最终密钥
     local f="$1" reuse="${2:-}" cur new tmp q
+    reject_variant_keys "$f" || return 1
     q=$'\x27'
 
     cur=$(read_controller_secret "$f")
@@ -2333,10 +2492,12 @@ config_mihomo() {
         return 1
     fi
 
-    mv -f -- "$merged" "$CONFIG_FILE"
-    chmod 600 "$CONFIG_FILE" || log_warn "设置配置权限失败：${CONFIG_FILE}"
+    if ! atomic_install "$merged" "$CONFIG_FILE" 600; then
+        log_error "写入配置失败（现有配置未改动）"
+        return 1
+    fi
 
-    apply_config "$bak" || return 1
+    apply_config "$bak" restart || return 1
 
     detect_network_info
 }
@@ -2374,36 +2535,50 @@ install_default_config_only() {
         return 1
     fi
 
-    mv -f -- "$base" "$CONFIG_FILE"
-    chmod 600 "$CONFIG_FILE" || log_warn "设置配置权限失败：${CONFIG_FILE}"
-
-    if [[ "$init_sys" == "unknown" ]]; then
-        log_warn "未识别 init 系统，跳过服务启动"
-        log_warn "请手动启动：${BIN_FILE} -d ${ROOT_DIR}"
-        return 0
-    fi
-
-    if ! service_do restart; then
-        log_error "服务启动失败，请查看日志：$(log_view_cmd)"
+    if ! atomic_install "$base" "$CONFIG_FILE" 600; then
+        log_error "写入默认配置失败（现有配置未改动）"
         return 1
     fi
-    if ! wait_active 10; then
-        log_error "服务未处于运行状态，请查看日志：$(log_view_cmd)"
-        return 1
-    fi
+
+    # 与带订阅路径共用 apply_config：启动失败回滚旧配置再重启
+    apply_config "$bak" restart || return 1
 
     detect_network_info
-    log_success "已使用默认配置启动（尚未添加订阅）"
+    if [[ "$init_sys" == "unknown" ]]; then
+        log_warn "已写入默认配置（尚未添加订阅），请手动启动服务"
+    else
+        log_success "已使用默认配置启动（尚未添加订阅）"
+    fi
     return 0
 }
 
-# 准备安装目录，覆盖安装前确认是否继续、是否保留现有订阅与配置。
+# 订阅段里有脚本不认识的 provider 名（改过名等）：保留模式下不能静默覆盖
+has_unrecognized_providers() { # $1=配置文件
+    local file="$1" first_level known
+    [[ -f "$file" ]] || return 1
+    known=$(count_providers "$file" 2>/dev/null || printf '0')
+    # 段内第一层键数多于 provider_N 数，说明混有改过名的订阅
+    first_level=$(awk -v re_pp="$RE_PROXY_PROVIDERS" '
+        function lead(s,    n) { n = 0; while (substr(s, n + 1, 1) == " ") n++; return n }
+        $0 ~ re_pp { f = 1; next }
+        f && /^[^[:space:]#]/ { f = 0 }
+        f && /^[[:space:]]+[^[:space:]#][^:]*:/ {
+            ind = lead($0)
+            if (min == 0 || ind < min) min = ind
+            keys[NR] = ind
+        }
+        END { for (i in keys) if (keys[i] == min) c++; print c + 0 }
+    ' "$file")
+    (( first_level > known ))
+}
+
+# 准备安装目录，覆盖安装前确认是否继续、是否保留现有订阅与密钥。
 prepare_dirs() {
     if [[ -d "$ROOT_DIR" ]]; then
         log_warn "检测到已存在的安装目录：${ROOT_DIR}"
         local bak ans=""
         if ! is_interactive; then
-            log_info "非交互环境，继续覆盖安装（现有订阅将保留，配置会先备份）"
+            log_info "非交互环境，继续覆盖安装（现有订阅与密钥将保留，其余刷新为默认配置，配置会先备份）"
         else
             read_input ans "${COLOR_CYAN}继续将覆盖安装，是否继续？[y/N]： ${COLOR_RESET}"
             case "$ans" in
@@ -2411,11 +2586,19 @@ prepare_dirs() {
                 *) log_info "已取消安装"; exit 0 ;;
             esac
 
-            read_input ans "${COLOR_CYAN}是否保留现有订阅与配置（保留会先备份，不保留将直接覆盖）？[Y/n]： ${COLOR_RESET}"
+            read_input ans "${COLOR_CYAN}是否保留现有订阅与密钥（其余刷新为默认配置，保留会先备份；不保留将直接覆盖）？[Y/n]： ${COLOR_RESET}"
             case "$ans" in
                 [Nn]*) keep_existing=0 ;;
                 *)     keep_existing=1 ;;
             esac
+        fi
+
+        if (( keep_existing )) && [[ -f "$CONFIG_FILE" ]]; then
+            # 改过名的订阅/变体键保留不了：改系统之前中止，不静默覆盖
+            reject_variant_keys "$CONFIG_FILE" || die "已中止安装（现有配置未改动）"
+            if has_unrecognized_providers "$CONFIG_FILE"; then
+                die "现有订阅不是 provider_01 这类命名，脚本无法保留，已中止安装（现有配置未改动）；请改名后重试，或选不保留直接覆盖"
+            fi
         fi
 
         if (( keep_existing )); then
@@ -2431,44 +2614,64 @@ prepare_dirs() {
     cd "$ROOT_DIR" || die "无法进入 ${ROOT_DIR}"
 }
 
-# 安装主流程：环境检测 → 依赖 → 内核 → 服务 → 面板 → 配置。
+# 内核已替换但后续步骤失败且服务没起来：恢复旧内核并拉起
+rollback_kernel_if_needed() {
+    (( kernel_had_old && kernel_was_running )) || return 0
+    [[ "$init_sys" != "unknown" ]] || return 0
+    service_is_active && return 0
+    log_warn "安装未完成且服务未运行，正在恢复旧内核..."
+    if ! stop_service_confirmed; then
+        log_error "仍有 mihomo 进程在运行，未回滚内核，请手动处理"
+        return 1
+    fi
+    rollback_binary "${BIN_FILE}.bak" || return 1
+    [[ -n "$prev_version" ]] && write_version_file "$prev_version" || true
+    if service_do start >/dev/null 2>&1 && wait_active 10; then
+        log_warn "已恢复旧内核并启动服务"
+    else
+        log_error "旧内核恢复后仍未启动，请查看日志：$(log_view_cmd)"
+    fi
+}
+
+# 安装主流程：先确认再改系统，依赖 → 内核 → 服务 → 面板 → 配置。
 install_mihomo() {
     step "检测系统环境"
     detect_distro
-    require_downloader
     log_info "系统：${distro}    包管理器：${pkg_mgr}    init：${init_sys}"
+
+    # 架构不支持/覆盖取消都在改系统之前判定
+    step "检测系统架构"
+    detect_arch || die "已中止安装（未改动系统）"
+    log_info "架构：${arch_raw} → ${arch}"
+    prepare_dirs
+
+    step "安装运行依赖"
+    install_dependencies
+    require_downloader
 
     step "检测网络"
     check_network
 
-    step "安装运行依赖"
-    install_dependencies
-
     step "检测 IP 转发"
     check_ip_forward
 
-    step "检测系统架构"
-    detect_arch
-    log_info "架构：${arch_raw} → ${arch}"
-
     step "下载 mihomo 内核"
-    prepare_dirs
     download_mihomo_binary || die "mihomo 安装失败"
 
     step "安装系统服务"
-    install_service || die "系统服务安装失败"
+    install_service || { rollback_kernel_if_needed; die "系统服务安装失败"; }
 
     step "安装管理面板"
     install_webui || log_warn "管理面板安装失败，不影响内核运行"
 
     step "安装管理脚本"
-    install_manager || die "管理脚本安装失败"
+    install_manager || { rollback_kernel_if_needed; die "管理脚本安装失败"; }
 
     step "写入配置"
     local has_subscription=1
     if (( keep_existing )) && (( $(count_providers "$CONFIG_FILE" 2>/dev/null || printf '0') > 0 )); then
-        log_info "检测到已有订阅，将保留并刷新默认配置"
-        config_mihomo || die "配置写入失败，请检查上方错误输出"
+        log_info "检测到已有订阅，将保留订阅与密钥，其余刷新为默认配置"
+        config_mihomo || { rollback_kernel_if_needed; die "配置写入失败，请检查上方错误输出"; }
     else
         printf '%s\n' "${COLOR_GREEN}y${COLOR_RESET}  现在添加订阅"
         printf '%s\n' "${COLOR_GREEN}n${COLOR_RESET}  暂不添加，仅装默认配置"
@@ -2485,12 +2688,13 @@ install_mihomo() {
         ans=${ans:-y}
         case "$ans" in
             [Yy]*)
-                config_mihomo || die "配置写入失败，请检查上方错误输出"
+                config_mihomo || { rollback_kernel_if_needed; die "配置写入失败，请检查上方错误输出"; }
                 ;;
             *)
                 has_subscription=0
                 log_info "已跳过添加订阅，仅装默认配置"
                 if ! install_default_config_only; then
+                    rollback_kernel_if_needed
                     log_error "默认配置安装失败，安装未完成（安装器已保留，可修复后重试）"
                     log_info "也可以手动准备配置放到 ${CONFIG_FILE}，再执行 mihomo 菜单 6 重启服务"
                     return 1

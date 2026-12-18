@@ -537,7 +537,9 @@ harness="${tmp_dir}/harness.sh"
     printf 'ROOT_DIR=%q\n' "$tmp_dir"
     fn_body "${ROOT_DIR}/mihomo.sh" clean_legacy_sysctl
     fn_body "${ROOT_DIR}/mihomo.sh" escape_yaml_dq
+    printf '%s\n' "RE_PROXY_PROVIDERS='^proxy-providers:[[:space:]]*(#.*)?\$'"
     fn_body "${ROOT_DIR}/mihomo.sh" read_controller_secret
+    fn_body "${ROOT_DIR}/mihomo.sh" reject_variant_keys
     fn_body "${ROOT_DIR}/mihomo.sh" ensure_controller_secret
     fn_body "${ROOT_DIR}/mihomo.sh" is_semver
     fn_body "${ROOT_DIR}/mihomo.sh" compare_semver
@@ -1452,6 +1454,89 @@ grep -q 'push|retry)' "${ROOT_DIR}/.github/workflows/release.yml" || wf_bad=1
 grep -q '内 mihomo.sh 版本为' "${ROOT_DIR}/.github/workflows/release.yml" || wf_bad=1
 grep -qF "(0|[1-9][0-9]*)" "${ROOT_DIR}/.github/workflows/release.yml" || wf_bad=1
 if (( wf_bad == 0 )); then ok 'CI/release timeout 与 shellcheck 钉版等守卫'; else bad 'CI/release 守卫缺失'; fi
+
+# 排除直连哨兵：选源结论是直连时，排除直连必须改走镜像，不能复用直连
+out17="$(bash -c '
+    source "$1"
+    probe_url() { return 0; }
+    source_decided=1; source_decided_at=$SECONDS; url_prefix=""; use_cdn=false
+    resolve_url "https://example.com/x" probe_url "__direct__" && printf "%s" "$resolved_url"
+' _ "$harness17" 2>/dev/null)" || out17=""
+case "$out17" in https://m1/*|https://m2/*) ok 'resolve_url 可排除直连' ;; *) bad "resolve_url 排除直连失效（${out17}）" ;; esac
+
+# alpha 版本直连返回坏内容：重试排除直连走镜像
+out17="$(bash -c '
+    source "$1"
+    probe_url() { return 0; }
+    http_get() { case "$1" in https://m1/*) printf "alpha-xyz789" ;; *) printf "<html>error</html>" ;; esac; }
+    source_decided=1; source_decided_at=$SECONDS; url_prefix=""; use_cdn=false
+    fetch_alpha_version
+' _ "$harness17" 2>/dev/null)" || out17=""
+if [[ "$out17" == "alpha-xyz789" ]]; then ok 'fetch_alpha_version 直连坏内容换镜像'; else bad "fetch_alpha_version 直连坏内容未换源（${out17}）"; fi
+
+# apply_config preserve：服务原本停止时只落盘校验，不擅自拉起
+{
+    printf '%s\n' 'log_info() { :; }' 'log_warn() { :; }' 'log_error() { :; }' 'log_success() { :; }'
+    printf '%s\n' 'CONFIG_FILE=/tmp/config.yaml' 'BIN_FILE=/tmp/mihomo' 'ROOT_DIR=/tmp' 'init_sys=systemd'
+    printf '%s\n' 'config_test() { return 0; }' 'service_is_active() { return 1; }' 'service_was_running() { return 1; }'
+    printf '%s\n' 'service_do() { printf "%s\n" "$1" >>"$TMP17/restarted"; }' 'wait_active() { return 0; }'
+    printf '%s\n' 'rollback_config() { return 0; }' 'log_view_cmd() { printf x; }'
+    fn_body "${ROOT_DIR}/mihomo.sh" apply_config
+} >"${tmp17}/apply-harness.sh"
+rm -f "${tmp17}/restarted"
+if TMP17="$tmp17" bash -c 'source "$1"; apply_config "" preserve' _ "${tmp17}/apply-harness.sh" 2>/dev/null \
+    && [[ ! -e "${tmp17}/restarted" ]]; then
+    ok 'apply_config 不拉起已停止服务'
+else
+    bad 'apply_config 擅自拉起已停止服务'
+fi
+
+# YAML 变体键守卫：secret/proxy-providers 非规范写法必须拦下，规范写法放行
+{
+    printf '%s\n' 'log_error() { :; }'
+    printf '%s\n' "RE_PROXY_PROVIDERS='^proxy-providers:[[:space:]]*(#.*)?\$'"
+    fn_body "${ROOT_DIR}/mihomo.sh" reject_variant_keys
+} >"${tmp17}/variant-harness.sh"
+printf 'secret : "x"\n' >"${tmp17}/v1.yaml"
+printf 'proxy-providers: {a: {type: http}}\n' >"${tmp17}/v2.yaml"
+printf 'secret: "x"\nproxy-providers:\n  provider_01:\n    type: http\n' >"${tmp17}/v3.yaml"
+variant_ok=1
+bash -c 'source "$1"; reject_variant_keys "$2"' _ "${tmp17}/variant-harness.sh" "${tmp17}/v1.yaml" 2>/dev/null && variant_ok=0
+bash -c 'source "$1"; reject_variant_keys "$2"' _ "${tmp17}/variant-harness.sh" "${tmp17}/v2.yaml" 2>/dev/null && variant_ok=0
+bash -c 'source "$1"; reject_variant_keys "$2"' _ "${tmp17}/variant-harness.sh" "${tmp17}/v3.yaml" 2>/dev/null || variant_ok=0
+if (( variant_ok )); then ok 'reject_variant_keys 拦变体键放行规范键'; else bad 'reject_variant_keys 守卫异常'; fi
+
+# Arch 仅缺可选依赖（nft/flock/pgrep）不整装中止
+{
+    printf '%s\n' 'log_info() { :; }' 'log_warn() { :; }' 'log_error() { :; }' 'log_success() { :; }'
+    printf '%s\n' 'die() { printf "DIE:%s\n" "$*" >&2; exit 1; }' 'pkg_mgr=pacman' 'init_sys=systemd'
+    printf '%s\n' 'command_exists() { case "$1" in unzip|gzip|jq|curl|systemctl) return 0 ;; *) return 1 ;; esac; }'
+    printf '%s\n' 'ip() { return 0; }' 'pkg_install() { return 0; }'
+    fn_body "${ROOT_DIR}/install.sh" pkg_name_for
+    fn_body "${ROOT_DIR}/install.sh" pkg_iproute_name
+    fn_body "${ROOT_DIR}/install.sh" install_nftables
+    fn_body "${ROOT_DIR}/install.sh" install_dependencies
+} >"${tmp17}/arch-harness.sh"
+if bash -c 'source "$1"; install_dependencies' _ "${tmp17}/arch-harness.sh" 2>/dev/null; then
+    ok 'Arch 仅缺可选依赖不中止'
+else
+    bad 'Arch 仅缺可选依赖整装中止'
+fi
+
+# 必须修批次静态守卫：nft mask、zip 大小列、init 识别、安装顺序、停服确认、保留语义
+fix_bad=0
+grep -q 'systemctl mask nftables' "${ROOT_DIR}/install.sh" || fix_bad=1
+grep -qF 'sum += $4' "${ROOT_DIR}/install.sh" || fix_bad=1
+grep -q '面板压缩包无法读取条目详情' "${ROOT_DIR}/install.sh" || fix_bad=1
+grep -q '/etc/systemd/system' <<<"$(fn_body "${ROOT_DIR}/install.sh" detect_init)" && fix_bad=1
+grep -q '/etc/systemd/system' <<<"$(fn_body "${ROOT_DIR}/mihomo.sh" detect_init)" && fix_bad=1
+grep -q 'stop_service_confirmed' "${ROOT_DIR}/install.sh" || fix_bad=1
+grep -q 'stop_service_confirmed' "${ROOT_DIR}/mihomo.sh" || fix_bad=1
+grep -q '保留现有订阅与密钥' "${ROOT_DIR}/install.sh" || fix_bad=1
+grep -q 'has_unrecognized_providers' "${ROOT_DIR}/install.sh" || fix_bad=1
+order17="$(fn_body "${ROOT_DIR}/install.sh" install_mihomo | grep -nE 'detect_arch|prepare_dirs|install_dependencies|check_ip_forward' | head -4 | cut -d: -f2 | tr -d ' ' | sed 's/[^a-z_].*//' | paste -sd, -)"
+[[ "$order17" == "detect_arch,prepare_dirs,install_dependencies,check_ip_forward" ]] || fix_bad=1
+if (( fix_bad == 0 )); then ok '必须修批次静态守卫'; else bad "必须修批次守卫缺失（order=${order17}）"; fi
 
 # 目录锁残留存活检查：持有者 pid 已死时清掉残留并抢锁成功
 mkdir -p "${tmp17}/lockhome/lock.d"
