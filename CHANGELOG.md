@@ -1,5 +1,11 @@
 # 更新日志
 
+## [2.6.32] - 2026-12-18
+
+### 修复
+
+- OpenRC 下 IP 转发持久化失效：全新 Alpine 的 sysctl 服务不在 boot 运行级别，开机不加载 `/etc/sysctl.d/99-mihomo-forward.conf`，重启后 `ip_forward` 变回 0，其他设备走内核转发的国内直连全部超时。安装时把 sysctl 加入 boot 运行级别；smoke 增加对应回归用例。已装机器手动执行 `rc-update add sysctl boot && sysctl -p /etc/sysctl.d/99-mihomo-forward.conf` 即可。
+
 ## [2.6.31] - 2026-12-18
 
 ### 修复

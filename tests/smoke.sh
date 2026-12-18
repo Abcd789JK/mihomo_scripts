@@ -1696,6 +1696,25 @@ else
     bad 'OpenRC 运行判断误判 supervisor pidfile'
 fi
 
+# OpenRC 开机要加载 sysctl.d：check_ip_forward 必须把 sysctl 加入 boot
+mkdir -p "${tmp17}/sysctl.d"
+touch "${tmp17}/sysctl-init"
+{
+    printf '%s\n' 'log_warn() { :; }' 'log_success() { :; }' 'init_sys=openrc'
+    printf 'SYSCTL_FILE=%q\n' "${tmp17}/sysctl.d/99-mihomo-forward.conf"
+    printf '%s\n' 'command_exists() { return 1; }'
+    printf '%s\n' 'sysctl() { case "$1" in -n) printf "0\n" ;; *) return 0 ;; esac; }'
+    printf 'rc-update() { printf "%%s\\n" "$*" >>%q; }\n' "${tmp17}/rc.log"
+    fn_body "${ROOT_DIR}/install.sh" sysctl_get
+    fn_body "${ROOT_DIR}/install.sh" check_ip_forward | sed "s|/etc/init.d/sysctl|${tmp17}/sysctl-init|g"
+} >"${tmp17}/forward-harness.sh"
+bash -c 'source "$1"; check_ip_forward' _ "${tmp17}/forward-harness.sh" >/dev/null 2>&1 || true
+if grep -qx 'add sysctl boot' "${tmp17}/rc.log" 2>/dev/null; then
+    ok 'OpenRC check_ip_forward 把 sysctl 加入 boot'
+else
+    bad 'OpenRC check_ip_forward 未把 sysctl 加入 boot'
+fi
+
 rm -rf -- "$tmp17"
 
 # 汇总

@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : install.sh
 # desc   : 一键安装 mihomo 内核、系统服务与管理面板并生成订阅配置
-# date   : 2026-12-18 21:38:47
+# date   : 2026-12-18 21:51:47
 # author : ChatGPT JK789
-# ver    : 2.6.31
+# ver    : 2.6.32
 # --------------------------------------------------
 
 # 与 mihomo.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.31"
+readonly SCRIPT_VERSION="2.6.32"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -1225,6 +1225,13 @@ check_ip_forward() {
     if [[ "$persist_ok" == true ]]; then
         if ! sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
             log_warn "重新加载 ${SYSCTL_FILE} 失败，请开机后手动确认转发配置"
+        fi
+    fi
+
+    # OpenRC 的 sysctl 不在 boot 时开机不加载 sysctl.d，转发重启即失效
+    if [[ "$init_sys" == "openrc" && -e /etc/init.d/sysctl ]]; then
+        if ! rc-update add sysctl boot >/dev/null 2>&1 9>&-; then
+            log_warn "sysctl 服务加入 boot 运行级别失败，重启后 IP 转发可能失效"
         fi
     fi
 
