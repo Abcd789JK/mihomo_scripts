@@ -1658,11 +1658,12 @@ else
 fi
 
 # OpenRC pidfile 存的是 supervisor 的 pid：其 mihomo 子进程在跑才算运行
+# 子进程用 bash 副本冒充：sleep 在 Ubuntu/Alpine 是多合一二进制，改名后按 argv0 派发会报 unknown program
 cp "$(command -v bash)" "${tmp17}/supervise-daemon"
-cp "$(command -v sleep)" "${tmp17}/mihomo-bin"
+cp "$(command -v bash)" "${tmp17}/mihomo-bin"
 chmod +x "${tmp17}/supervise-daemon" "${tmp17}/mihomo-bin"
 cat >"${tmp17}/sup.sh" <<'EOS'
-"$1" 30 &
+"$1" -c 'sleep 30; :' &
 printf '%s\n' "$!" >"$2"
 wait "$!" 2>/dev/null || true
 sleep 30
