@@ -20,7 +20,7 @@ CDN 加速安装（国内直连不通时用，jsDelivr）：
 bash <(curl -fsSL https://cdn.jsdelivr.net/gh/Abcd789JK/mihomo_scripts@main/install.sh)
 ```
 
-两条装的是同一来源的 `main` 分支脚本，只是下载地址不同；jsDelivr 有缓存，刚发新版时可能晚一点才更新。装的过程中脚本会自动选源，内核和配套文件直连不通会改走镜像，不用再手动换。
+两条装的是同一来源的 `main` 分支脚本，只是下载地址不同；jsDelivr 有缓存，刚发新版时可能晚一点才更新。装的过程中脚本会自动选源：直连慢时内核和配套文件改走内置镜像（共 7 个，逐个测速挑快的），不用再手动换。
 
 PVE / LXC 容器要先给容器直通 TUN，步骤和截图见 [pve-tun.md](./pve-tun.md)。
 
@@ -419,7 +419,7 @@ systemctl enable --now sshd
 
 **安装命令 404 或 raw 拉不下来**
 
-换 jsDelivr 镜像，或在原地址前加 `https://gh-proxy.com/`、`https://github.boki.moe/` 前缀，这两个也是脚本内置的备用镜像。脚本地址固定 `main` 分支，不接受位置参数。
+换 jsDelivr 镜像，或在原地址前加 `https://gh-proxy.com/`、`https://fastgit.cc/` 等前缀，这些也是脚本内置的备用镜像。脚本地址固定 `main` 分支，不接受位置参数。
 
 **执行完 `install.sh` 不见了**
 

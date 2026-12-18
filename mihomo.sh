@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : mihomo.sh
 # desc   : mihomo 内核与订阅配置的交互式管理脚本
-# date   : 2026-12-18 10:05:40
+# date   : 2026-12-18 20:58:55
 # author : ChatGPT JK789
-# ver    : 2.6.27
+# ver    : 2.6.28
 # --------------------------------------------------
 
 # 与 install.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.27"
+readonly SCRIPT_VERSION="2.6.28"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -72,7 +72,8 @@ readonly MIHOMO_API_TAGS="https://api.github.com/repos/MetaCubeX/mihomo/releases
 # proxy-providers 段头正则唯一定义，改判定只改这里
 readonly RE_PROXY_PROVIDERS='^proxy-providers:[[:space:]]*(#.*)?$'
 
-readonly MIRRORS=("https://gh-proxy.com" "https://github.boki.moe")
+# GitHub 加速镜像（2026-12-18 实测内核/raw 内容一致），失效的测速为 0 自动跳过
+readonly MIRRORS=("https://gh-proxy.com" "https://fastgit.cc" "https://xsadwsd.kdns.fr" "https://ghproxy.vip" "https://gh.dpik.top" "https://tvv.tw" "https://github.boki.moe")
 # 探测顺序以 GitHub 自身可达性为准，Google 仅作通用连通性兜底。
 readonly PROBE_TARGETS=(
     "https://github.com/robots.txt"
@@ -767,7 +768,7 @@ format_speed() { # $1=KB/s
     awk -v kb="$1" 'BEGIN { if (kb >= 1024) printf "%.1f MB/s", kb / 1024; else printf "%d KB/s", kb }'
 }
 
-# 按速度选源
+# 按速度选源：直连慢时优先镜像，测速只作参考
 pick_fastest_source() { # $1=样本 URL（建议传真实待下载文件）
     local sample="$1" d s m best="" best_speed=0
 
@@ -783,31 +784,42 @@ pick_fastest_source() { # $1=样本 URL（建议传真实待下载文件）
         return 0
     fi
 
-    # 镜像逐个测速（并行分摊带宽不公平）
-    best_speed="$d"
+    # 镜像逐个测速（并行分摊带宽不公平），够快就不再测后面的
     for m in "${MIRRORS[@]}"; do
         s=$(measure_speed "${m}/${sample}")
-        if (( s > best_speed )); then
+        log_info "镜像 ${m#https://} 测速 $(format_speed "$s")"
+        if (( s > best_speed )) || [[ -z "$best" ]]; then
             best_speed="$s"
             best="$m"
         fi
+        (( s >= 1024 )) && break
     done
 
-    if (( best_speed == 0 )); then
-        log_error "直连与镜像均不可用，请检查网络"
-        return 1
+    # 最快镜像没跑赢直连时复测一次：冷缓存首次请求慢，不直接判死
+    if [[ -n "$best" ]] && (( best_speed <= d )); then
+        s=$(measure_speed "${best}/${sample}")
+        log_info "镜像 ${best#https://} 复测 $(format_speed "$s")"
+        (( s > best_speed )) && best_speed="$s"
     fi
 
     source_decided=1
     source_decided_at="$SECONDS"
-    if [[ -n "$best" ]]; then
+    # 测速全 0 不等于下不了：镜像优先走下载的换源链，不中止
+    if (( d == 0 && best_speed == 0 )); then
         url_prefix="$best"
         use_cdn=true
-        log_warn "直连 $(format_speed "$d")，镜像 $(format_speed "$best_speed")，已切换镜像"
+        log_warn "测速无结果，优先镜像尝试下载，失败自动换源"
+        return 0
+    fi
+    # 直连很慢时镜像只要不低于直连一半就优先走镜像，失败自动回直连
+    if [[ -n "$best" ]] && (( best_speed > d || (d < 256 && best_speed * 2 >= d) )); then
+        url_prefix="$best"
+        use_cdn=true
+        log_warn "直连 $(format_speed "$d")，镜像 ${best#https://} $(format_speed "$best_speed")，已切换镜像"
     else
         url_prefix=""
         use_cdn=false
-        log_warn "直连 $(format_speed "$d")，镜像未更快，仍使用直连"
+        log_warn "直连 $(format_speed "$d")，镜像最高 $(format_speed "$best_speed")，仍使用直连"
     fi
 }
 

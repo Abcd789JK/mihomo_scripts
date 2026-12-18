@@ -1250,6 +1250,58 @@ else
     bad "pick_fastest_source 测速方式异常（${out17}）"
 fi
 
+# 直连很慢时优先镜像：直连 66、镜像 40（不低于直连一半）也切镜像
+out17="$(bash -c '
+    source "$1"
+    measure_speed() { case "$1" in https://m1/*) printf 40 ;; https://m2/*) printf 0 ;; *) printf 66 ;; esac; }
+    pick_fastest_source "https://example.com/big" && printf "%s" "$url_prefix"
+' _ "$harness17" 2>/dev/null)" || out17=""
+if [[ "$out17" == "https://m1" ]]; then ok 'pick_fastest_source 直连慢优先镜像'; else bad "直连慢未切镜像（${out17}）"; fi
+
+# 直连够用时不硬切慢镜像：直连 400、镜像 250 保持直连
+out17="$(bash -c '
+    source "$1"
+    measure_speed() { case "$1" in https://m1/*) printf 250 ;; https://m2/*) printf 0 ;; *) printf 400 ;; esac; }
+    pick_fastest_source "https://example.com/big" && printf "[%s]" "$url_prefix"
+' _ "$harness17" 2>/dev/null)" || out17=""
+if [[ "$out17" == "[]" ]]; then ok 'pick_fastest_source 直连够用不硬切镜像'; else bad "直连够用误切镜像（${out17}）"; fi
+
+# 镜像冷缓存首次测速 0、复测快：复测后切镜像
+out17="$(TMP17="$tmp17" bash -c '
+    source "$1"
+    measure_speed() {
+        case "$1" in
+            https://m1/*)
+                n=$(cat "$TMP17/m1count" 2>/dev/null || printf 0); n=$((n + 1)); printf "%s" "$n" >"$TMP17/m1count"
+                if (( n == 1 )); then printf 0; else printf 900; fi ;;
+            https://m2/*) printf 0 ;;
+            *) printf 0 ;;
+        esac
+    }
+    pick_fastest_source "https://example.com/big" && printf "%s" "$url_prefix"
+' _ "$harness17" 2>/dev/null)" || out17=""
+if [[ "$out17" == "https://m1" ]]; then ok 'pick_fastest_source 镜像复测冷缓存'; else bad "镜像复测未切镜像（${out17}）"; fi
+
+# 测速全 0 不中止：降级镜像优先走下载换源链
+out17="$(bash -c '
+    source "$1"
+    measure_speed() { printf 0; }
+    pick_fastest_source "https://example.com/big" && printf "%s|%s" "$url_prefix" "$use_cdn"
+' _ "$harness17" 2>/dev/null)" || out17=""
+if [[ "$out17" == "https://m1|true" ]]; then ok 'pick_fastest_source 测速全零不中止'; else bad "测速全零处理异常（${out17}）"; fi
+
+# 镜像够快就不再测后面的：镜像1 2000 KB/s 时不测镜像2
+out17="$(TMP17="$tmp17" bash -c '
+    source "$1"
+    measure_speed() { printf "%s\n" "$1" >>"$TMP17/order3"; case "$1" in https://m1/*) printf 2000 ;; https://m2/*) printf 800 ;; *) printf 100 ;; esac; }
+    pick_fastest_source "https://example.com/big" && printf "%s|%s" "$url_prefix" "$(paste -sd, "$TMP17/order3")"
+' _ "$harness17" 2>/dev/null)" || out17=""
+if [[ "$out17" == "https://m1|https://example.com/big,https://m1/https://example.com/big" ]]; then
+    ok 'pick_fastest_source 镜像够快提前结束测速'
+else
+    bad "镜像够快仍测全部镜像（${out17}）"
+fi
+
 # 内核资产探测覆盖镜像2
 if bash -c 'source "$1"; probe_asset() { [[ "$1" == https://m2/* ]]; }; asset_exists "https://example.com/a.gz"' _ "$harness17" 2>/dev/null; then
     ok 'asset_exists 探测全部候选源含镜像2'
