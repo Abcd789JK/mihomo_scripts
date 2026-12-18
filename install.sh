@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : install.sh
 # desc   : 一键安装 mihomo 内核、系统服务与管理面板并生成订阅配置
-# date   : 2026-12-18 09:55:17
+# date   : 2026-12-18 10:05:40
 # author : ChatGPT JK789
-# ver    : 2.6.25
+# ver    : 2.6.26
 # --------------------------------------------------
 
 # 与 mihomo.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.25"
+readonly SCRIPT_VERSION="2.6.26"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -2489,7 +2489,7 @@ install_mihomo() {
     fi
     printf '%s\n' "${COLOR_YELLOW}注意：mixed-port 7890 不受密钥保护，建议用防火墙限制来源${COLOR_RESET}"
     if (( has_subscription == 0 )); then
-        kv "下一步" "执行 ${COLOR_GREEN}mihomo${COLOR_RESET} → 配置管理 → 添加订阅"
+        kv "下一步" "执行 ${COLOR_GREEN}mihomo${COLOR_RESET} → 订阅与配置 → 添加订阅"
     fi
     hr
     cmd_row "mihomo"  "管理命令（安装、更新、卸载、配置）"

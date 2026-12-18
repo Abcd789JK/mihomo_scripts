@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : mihomo.sh
 # desc   : mihomo 内核与订阅配置的交互式管理脚本
-# date   : 2026-12-18 09:55:17
+# date   : 2026-12-18 10:05:40
 # author : ChatGPT JK789
-# ver    : 2.6.25
+# ver    : 2.6.26
 # --------------------------------------------------
 
 # 与 install.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.25"
+readonly SCRIPT_VERSION="2.6.26"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -40,7 +40,7 @@ umask 077
 readonly SCRIPT_NAME="mihomo 管理脚本"
 readonly SCRIPT_AUTHOR="ChatGPT JK789"
 readonly USAGE_NOTE_1="更新内核不影响配置；重装时可选择保留订阅与面板密钥"
-readonly USAGE_NOTE_2="订阅在「配置管理」里增删改，不要直接改配置文件"
+readonly USAGE_NOTE_2="订阅在「订阅与配置」里增删改，不要直接改配置文件"
 
 readonly ROOT_DIR="/root/mihomo"
 readonly CONFIG_FILE="${ROOT_DIR}/config.yaml"
@@ -1192,7 +1192,6 @@ check_installation() {
 # 打印状态面板，按系统运行 / 版本更新 / 网络访问三组排列，不新增分组标题。
 show_status() {
     local install_status run_status auto_start software_version update_time script_path
-    local kernel_chan
     detect_network_info
 
     script_path=$(command -v mihomo 2>/dev/null || true)
@@ -1215,7 +1214,6 @@ show_status() {
         run_status="${COLOR_GRAY}未安装${COLOR_RESET}"
         auto_start="${COLOR_GRAY}未安装${COLOR_RESET}"
         software_version="${COLOR_GRAY}未安装${COLOR_RESET}"
-        kernel_chan="未安装"
     else
         install_status="${COLOR_GREEN}已安装${COLOR_RESET}"
         # 正常停止用灰色"已停止"，只有 systemd 明确报 failed 才算运行异常。
@@ -1260,11 +1258,6 @@ show_status() {
         else
             software_version="未知"
         fi
-        if [[ "$software_version" != "未知" ]]; then
-            kernel_chan=$(channel_name "$(detect_channel "$software_version")")
-        else
-            kernel_chan="未知"
-        fi
     fi
 
     # 系统运行
@@ -1278,18 +1271,18 @@ show_status() {
     fi
     hr
 
-    # 版本更新：内核通道按内核版本真实信息着色；脚本固定 main，不单独展示通道。
-    kv "内核版本" "$software_version"
+    # 内核版本与通道合并一行，通道按版本着色
     if [[ -f "$BIN_FILE" && "$software_version" != "未安装" && "$software_version" != "未知" ]]; then
         if [[ "$(detect_channel "$software_version")" == "alpha" ]]; then
-            kv "内核通道" "${COLOR_YELLOW}${kernel_chan}${COLOR_RESET}"
+            kv "内核版本" "${software_version}（${COLOR_YELLOW}测试版${COLOR_RESET}）"
         else
-            kv "内核通道" "${COLOR_GREEN}${kernel_chan}${COLOR_RESET}"
+            kv "内核版本" "${software_version}（${COLOR_GREEN}正式版${COLOR_RESET}）"
         fi
     else
-        kv "内核通道" "${COLOR_GRAY}${kernel_chan}${COLOR_RESET}"
+        kv "内核版本" "$software_version"
     fi
-    # 脚本版本不在此展示：菜单页头（print_header）已显示一次。
+    # 脚本版本不在此展示：菜单页头已显示一次；日期不显示秒
+    [[ "$update_time" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}$ ]] && update_time=${update_time%:*}
     kv "脚本日期" "$update_time"
     hr
 
@@ -1299,16 +1292,17 @@ show_status() {
     else
         kv "本机 IPv4" "${COLOR_GRAY}无${COLOR_RESET}"
     fi
-    if [[ -n "${ipv6:-}" ]]; then
-        kv "本机 IPv6" "$ipv6"
-    else
-        kv "本机 IPv6" "${COLOR_GRAY}无${COLOR_RESET}"
-    fi
+    [[ -n "${ipv6:-}" ]] && kv "本机 IPv6" "$ipv6"
     if [[ -f "$CONFIG_FILE" ]]; then
-        # 面板地址标签仍为青色（kv 统一），URL 本身用亮青色以便阅读；正常字重，不加粗、不加下划线
         kv "面板地址" "${COLOR_BRIGHT_CYAN}$(panel_url)${COLOR_RESET}"
+        if [[ -n "$(read_controller_secret "$CONFIG_FILE" 2>/dev/null || true)" ]]; then
+            kv "面板密钥" "${COLOR_GREEN}已设置${COLOR_RESET}"
+        else
+            kv "面板密钥" "${COLOR_YELLOW}未设置${COLOR_RESET}"
+        fi
     else
         kv "面板地址" "${COLOR_GRAY}未安装${COLOR_RESET}"
+        kv "面板密钥" "${COLOR_GRAY}未安装${COLOR_RESET}"
     fi
 }
 
@@ -2347,7 +2341,7 @@ manage_secret() {
     esac
 }
 
-# 配置管理菜单
+# 订阅与配置菜单
 config_menu() {
     check_installation || return 1
     hreq
@@ -3236,9 +3230,9 @@ menu() {
         printf '%s%2d%s. %s\n' "$COLOR_GREEN" 8  "$COLOR_RESET" "禁用开机自启"
         printf '%s%2d%s. %s\n' "$COLOR_GREEN" 9  "$COLOR_RESET" "切换内核通道"
         hr
-        printf '%s%2d%s. %s\n' "$COLOR_GREEN" 10 "$COLOR_RESET" "配置管理"
-        printf '%s%2d%s. %s\n' "$COLOR_GREEN" 12 "$COLOR_RESET" "更新脚本"
-        printf '%s%2d%s. %s\n' "$COLOR_GREEN" 0  "$COLOR_RESET" "退出脚本"
+        printf '%s%2d%s. %s\n' "$COLOR_GREEN" 10 "$COLOR_RESET" "订阅与配置"
+        printf '%s%2d%s. %s\n' "$COLOR_GREEN" 12 "$COLOR_RESET" "更新管理脚本"
+        printf '%s%2d%s. %s\n' "$COLOR_GREEN" 0  "$COLOR_RESET" "退出"
         hreq
         show_status
         hreq
