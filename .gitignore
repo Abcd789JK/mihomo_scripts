@@ -37,6 +37,12 @@ config*.yml
 # 订阅链接与节点列表
 *.sub
 sub.txt
+sub.yaml
+sub.yml
+airport.yaml
+airport.yml
+my.yaml
+my.yml
 subscription*
 subscribe*
 nodes.*

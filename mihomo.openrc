@@ -12,9 +12,10 @@ pidfile="/run/mihomo.pid"
 
 command_background=true
 
-# 崩溃 5 秒后拉起、不限次数，与 systemd Restart=always/RestartSec=5 对齐
+# 崩溃 5 秒后拉起，60 秒内最多 5 次，与 systemd 启动限流对齐
 respawn_delay=5
-respawn_max=0
+respawn_max=5
+respawn_period=60
 
 # 内核日志转发 syslog（不转发会被 supervise-daemon 丢弃）
 output_logger="logger -t mihomo"

@@ -50,11 +50,17 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      sha: ${{ steps.checked.outputs.sha }}
     steps:
       - name: 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'push' && github.sha || (inputs.mode == 'backfill' && inputs.tag || 'main') }}
+
+      - name: 记录已验证提交
+        id: checked
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: 运行静态自检
         run: bash tests/smoke.sh
@@ -63,6 +69,7 @@ jobs:
         run: |
           curl -fsSL -o "$RUNNER_TEMP/shellcheck.tar.xz" \
             https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
           sudo install -m 755 "$RUNNER_TEMP/shellcheck-v0.11.0/shellcheck" /usr/local/bin/shellcheck
           grep -q 'version: 0.11.0' < <(shellcheck --version)
@@ -82,7 +89,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # push 事件固定检出触发提交（Tag 必须指向它）；手动补建时检出 main 再切到目标 Tag
-          ref: ${{ github.event_name == 'push' && github.sha || 'main' }}
+          ref: ${{ github.event_name == 'push' && github.sha || (inputs.mode == 'retry' && needs.verify.outputs.sha || 'main') }}
           fetch-depth: 0
           fetch-tags: true
 
@@ -146,18 +153,28 @@ jobs:
             VERSION="$(read_version "$GITHUB_SHA")" || exit 1
             TAG="v$VERSION"
 
-            # before 为全零（新建分支 / 首次推送）或对象不可达（历史被改写）时，无法比较版本，不自动发布
-            if [[ ! "$BEFORE_SHA" =~ ^[0-9a-f]{40}$ ]] \
-              || [[ "$BEFORE_SHA" =~ ^0+$ ]] \
-              || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            # before 全零是新建分支，跳过；对象不可达是历史被改写，必须报错不能静默跳过
+            if [[ "$BEFORE_SHA" =~ ^0+$ ]]; then
               ACTION="skip"
-              REASON="before 提交不可用（首次推送或 before SHA 无效），不自动创建 Tag 或 Release"
+              REASON="before 为全零（新建分支或首次推送），不自动创建 Tag 或 Release"
+            elif [[ ! "$BEFORE_SHA" =~ ^[0-9a-f]{40}$ ]] \
+              || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              echo "::error::before 提交不可达（历史可能被改写），无法比较版本；确认无误后手动 retry 发布当前版本"
+              exit 1
             else
               OLD="$(read_version "$BEFORE_SHA")" || exit 1
               if [ "$VERSION" = "$OLD" ]; then
                 ACTION="skip"
                 REASON="SCRIPT_VERSION 未变化（${OLD}），普通提交不发布"
               elif ver_gt "$VERSION" "$OLD"; then
+                # 一次 push 跨多个版本只会发最后一个，中间版本静默丢失：直接报错
+                for c in $(git rev-list --reverse "${BEFORE_SHA}..${GITHUB_SHA}"); do
+                  cv="$(read_version "$c")" || exit 1
+                  if [ "$cv" != "$OLD" ] && [ "$cv" != "$VERSION" ]; then
+                    echo "::error::一次 push 跨了多个版本（${OLD} → ${cv} → ${VERSION}），中间版本不会发布；请拆开推送或手动 backfill"
+                    exit 1
+                  fi
+                done
                 REASON="SCRIPT_VERSION ${OLD} → ${VERSION}"
               else
                 echo "::error::版本降级：${OLD} → ${VERSION}，不允许创建 Tag 或 Release"
@@ -292,11 +309,21 @@ jobs:
           # 建 Tag 前预检，防打出无法回收的 Tag
           api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$TAG"
           code="$(curl -sS --connect-timeout 10 --max-time 30 \
-            -o /dev/null -w '%{http_code}' \
+            -o "$RUNNER_TEMP/release.json" -w '%{http_code}' \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "$api")"
+          # draft 不出现在 releases/tags 接口里，必须列 releases 按 tag_name 查
+          if curl -fsS --connect-timeout 10 --max-time 30 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              | jq -e --arg tag "$TAG" '[.[] | select(.tag_name == $tag and .draft == true)] | length > 0' >/dev/null; then
+            echo "::error::Tag $TAG 有未发布的 draft Release，请先在 GitHub 发布或删除它再重试"
+            exit 1
+          fi
           case "$code" in
             200)
               echo "exists=true" >> "$GITHUB_OUTPUT"

@@ -60,8 +60,8 @@ PVE / LXC 容器要先给容器直通 TUN，步骤和截图见 [pve-tun.md](./pv
 | 前提 | 说明 |
 |---|---|
 | root 权限 | 要写 `/usr/bin`、系统服务和 `sysctl` |
-| Bash | 脚本用了 `pipefail`、`[[ ]]` 和进程替换，`dash` / `sh` 跑不了。Alpine 默认只有 busybox sh |
-| `curl` 或 `wget` | 有一个就行，脚本不会代装 |
+| Bash 4.4+ | 脚本用了 `pipefail`、`[[ ]]` 和进程替换，`dash` / `sh` 跑不了，旧 bash 也会直接报错。Alpine 默认只有 busybox sh |
+| `curl` 或 `wget` | 有一个就行；都没有时安装器自动装 `curl` |
 
 Alpine 先补 Bash 和下载器：
 
@@ -226,6 +226,8 @@ OpenRC 的前提是 syslog 在运行，Alpine 默认的 busybox syslogd 就够�
 
 只启用 TUN，不提供 TProxy 切换。真需要 TProxy 自己写 nftables 规则改配置，不在本项目支持范围内。
 
+IPv6 默认关（`ipv6: false`）：局域网设备如果从路由器拿到 IPv6 地址和 DNS，IPv6 流量可能绕过 TUN 和分流规则。要么在路由器上关 IPv6 下发，要么自己改配置开启 IPv6 并确认规则覆盖。
+
 ### 机场订阅
 
 订阅通过菜单写进 `proxy-providers`，编号 `provider_01` 往后排，每条带 `url`、`type: http`、`interval: 86400`、`health-check`，节点名加机场名前缀：
@@ -245,9 +247,9 @@ proxy-providers:
 
 ### 修改与生效
 
-所有写操作（增删改订阅、重置配置、换密钥）先备份 `config.yaml.bak`，写入后校验并重启，校验或重启失败回滚到备份。
+所有写操作（增删改订阅、重置配置、换密钥）校验通过后、替换之前备份 `config.yaml.bak`，写入后重启，失败回滚到备份；中途取消不覆盖上一份备份。服务原本停止时改配置只写文件，不会把它拉起来。
 
-重置配置文件（菜单 10 → 4）用仓库默认配置覆盖当前配置，订阅要重新添加，面板密钥重新生成，原配置留在 `config.yaml.bak`。
+重置配置文件（菜单 10 → 4）用仓库默认配置覆盖当前配置，订阅要重新添加；重置时会问是否设置面板密钥，选设置就生成新密钥，原配置留在 `config.yaml.bak`。
 
 手改 `config.yaml` 后先校验再重启，别把语法错误带进运行态：
 
@@ -258,7 +260,7 @@ systemctl restart mihomo                                             # 或菜单
 
 ### 面板密钥
 
-密钥在 `external-controller` 的 `secret` 字段，安装结束时打印一次，不写日志。之后在菜单 **10 → 5** 查看、启用、禁用或重新生成，改完要重新登录面板。禁用时脚本会提示监听范围。`mixed-port` 7890 始终不受密钥保护。
+密钥是与 `external-controller` 同级的顶层 `secret` 字段，安装结束时打印一次，不写日志。之后在菜单 **10 → 5** 查看、生成或移除，改完要重新登录面板。禁用时脚本会提示监听范围。`mixed-port` 7890 始终不受密钥保护。
 
 ## 内核通道
 

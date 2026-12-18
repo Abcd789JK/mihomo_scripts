@@ -152,13 +152,38 @@ config_keys='mixed-port external-controller external-ui tun dns proxies proxy-gr
 if python3 -c 'import yaml' >/dev/null 2>&1; then
     if CONFIG_KEYS="$config_keys" python3 - "${ROOT_DIR}/config.yaml" <<'PYEOF'
 import os, sys, yaml
-cfg = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+
+class NoDupLoader(yaml.SafeLoader):
+    pass
+
+def no_dup(loader, node):
+    keys = [k.value for k, _ in node.value]
+    assert len(keys) == len(set(keys)), f"重复键: {keys}"
+    return yaml.SafeLoader.construct_mapping(loader, node)
+
+NoDupLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, no_dup)
+cfg = yaml.load(open(sys.argv[1], encoding="utf-8"), Loader=NoDupLoader)
 assert isinstance(cfg, dict), "顶层不是映射"
 for k in os.environ["CONFIG_KEYS"].split():
     assert k in cfg, f"缺少关键字段 {k}"
+assert "secret" not in cfg, "默认模板不得带 secret"
 assert isinstance(cfg["mixed-port"], int)
 assert isinstance(cfg["tun"], dict) and isinstance(cfg["dns"], dict)
 assert isinstance(cfg["rules"], list) and cfg["rules"]
+groups = [g["name"] for g in cfg["proxy-groups"]]
+assert len(groups) == len(set(groups)), "代理组重名"
+targets = set(groups) | {p["name"] for p in cfg.get("proxies") or []} | {"DIRECT", "REJECT", "PASS"}
+providers = set((cfg.get("rule-providers") or {}).keys())
+for g in cfg["proxy-groups"]:
+    for ref in g.get("proxies") or []:
+        assert ref in targets, f"组 {g['name']} 引用不存在的 {ref}"
+for rule in cfg["rules"]:
+    parts = [x.strip() for x in str(rule).split(",")]
+    if parts[0] == "RULE-SET":
+        assert parts[1] in providers, f"规则引用不存在的 rule-provider {parts[1]}"
+        assert parts[2] in targets, f"规则目标不存在 {parts[2]}"
+    elif parts[0] == "MATCH":
+        assert parts[1] in targets, f"MATCH 目标不存在 {parts[1]}"
 PYEOF
     then
         ok 'config.yaml YAML 解析与关键字段校验'
@@ -1014,7 +1039,7 @@ harness16="${tmp16}/harness.sh"
 out16="$(bash -c '
     source "$1"
     probe_url() { return 0; }
-    source_decided=1; source_decided_at=$SECONDS; url_prefix="https://m1"; use_cdn=true
+    source_decided=1; source_decided_at=$SECONDS; url_prefix="https://m1"; use_cdn=true; network_checked_at=-600
     check_network
     printf "decided=%s prefix=%s cdn=%s\n" "$source_decided" "${url_prefix:-none}" "$use_cdn"
 ' _ "$harness16" 2>/dev/null)" || out16=""
@@ -1438,7 +1463,7 @@ fi
 # 保留安装无订阅沿用旧密钥、面板解压大小上限、卸载 .old 明确提示
 if grep -q '保留安装时旧密钥一律沿用' "${ROOT_DIR}/install.sh" \
     && grep -q '解压总大小上限防 zip 炸弹' "${ROOT_DIR}/install.sh" \
-    && grep -q '将一并删除暂存的旧目录' "${ROOT_DIR}/mihomo.sh"; then
+    && grep -q '暂存的旧目录也会一并删除' "${ROOT_DIR}/mihomo.sh"; then
     ok '旧密钥沿用/解压上限/卸载 .old 提示'
 else
     bad '旧密钥沿用/解压上限/卸载提示缺失'
@@ -1537,6 +1562,86 @@ grep -q 'has_unrecognized_providers' "${ROOT_DIR}/install.sh" || fix_bad=1
 order17="$(fn_body "${ROOT_DIR}/install.sh" install_mihomo | grep -nE 'detect_arch|prepare_dirs|install_dependencies|check_ip_forward' | head -4 | cut -d: -f2 | tr -d ' ' | sed 's/[^a-z_].*//' | paste -sd, -)"
 [[ "$order17" == "detect_arch,prepare_dirs,install_dependencies,check_ip_forward" ]] || fix_bad=1
 if (( fix_bad == 0 )); then ok '必须修批次静态守卫'; else bad "必须修批次守卫缺失（order=${order17}）"; fi
+
+# wget 下载大小上限：超限截断并失败，不把大文件写满磁盘
+{
+    printf '%s\n' 'command_exists() { return 1; }'
+    printf '%s\n' 'wget() { printf "0123456789abcdef"; }'
+    fn_body "${ROOT_DIR}/mihomo.sh" http_download
+} >"${tmp17}/wget-harness.sh"
+if bash -c 'source "$1"; http_download https://example.com/x "$2" 5 8' _ "${tmp17}/wget-harness.sh" "${tmp17}/dl.bin" 2>/dev/null; then
+    bad 'wget 下载超限未失败'
+elif [[ ! -f "${tmp17}/dl.bin" ]] || (( $(wc -c <"${tmp17}/dl.bin") <= 9 )); then
+    ok 'wget 下载大小上限生效'
+else
+    bad 'wget 下载未截断'
+fi
+
+# commit_config 提交时才备份：成功后 .bak 是提交前的配置
+{
+    printf '%s\n' 'log_info() { :; }' 'log_warn() { :; }' 'log_error() { :; }' 'log_success() { :; }'
+    printf 'CONFIG_FILE=%q\n' "${tmp17}/commit-config.yaml"
+    printf '%s\n' 'tmp_files=()' 'config_test() { return 0; }' 'apply_config() { return 0; }'
+    fn_body "${ROOT_DIR}/mihomo.sh" atomic_install
+    fn_body "${ROOT_DIR}/mihomo.sh" backup_config
+    fn_body "${ROOT_DIR}/mihomo.sh" commit_config
+} >"${tmp17}/commit-harness.sh"
+printf 'old-config\n' >"${tmp17}/commit-config.yaml"
+printf 'older-backup\n' >"${tmp17}/commit-config.yaml.bak"
+printf 'new-config\n' >"${tmp17}/commit-new.yaml"
+if bash -c 'source "$1"; commit_config "$2" "" 测试' _ "${tmp17}/commit-harness.sh" "${tmp17}/commit-new.yaml" 2>/dev/null \
+    && grep -qx 'old-config' "${tmp17}/commit-config.yaml.bak" \
+    && grep -qx 'new-config' "${tmp17}/commit-config.yaml"; then
+    ok 'commit_config 提交时备份'
+else
+    bad 'commit_config 备份时机异常'
+fi
+
+# atomic_install 目标是目录时拒绝，不能把文件塞进目录报成功
+mkdir -p "${tmp17}/dest-dir"
+printf 'x\n' >"${tmp17}/src-file"
+if bash -c 'source "$1"; atomic_install "$2" "$3" 600' _ "${tmp17}/commit-harness.sh" "${tmp17}/src-file" "${tmp17}/dest-dir" 2>/dev/null; then
+    bad 'atomic_install 目标为目录仍报成功'
+else
+    ok 'atomic_install 拒绝目录目标'
+fi
+
+# is_semver 拒绝超长数字段，防算术溢出
+{
+    fn_body "${ROOT_DIR}/mihomo.sh" is_semver
+} >"${tmp17}/semver-harness.sh"
+if bash -c 'source "$1"; is_semver 9999999999.0.0' _ "${tmp17}/semver-harness.sh" 2>/dev/null; then
+    bad 'is_semver 接受超长数字段'
+else
+    ok 'is_semver 拒绝超长数字段'
+fi
+
+# 应该修批次静态守卫
+fix2_bad=0
+grep -q '确认删除订阅' "${ROOT_DIR}/mihomo.sh" || fix2_bad=1
+grep -q '确认切换到内核' "${ROOT_DIR}/mihomo.sh" || fix2_bad=1
+grep -q 'read_subscription.*|| {' "${ROOT_DIR}/mihomo.sh" || fix2_bad=1
+grep -q 'needs.verify.outputs.sha' "${ROOT_DIR}/.github/workflows/release.yml" || fix2_bad=1
+grep -q '8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198' "${ROOT_DIR}/.github/workflows/ci.yml" || fix2_bad=1
+grep -q '8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198' "${ROOT_DIR}/.github/workflows/release.yml" || fix2_bad=1
+grep -q 'draft' "${ROOT_DIR}/.github/workflows/release.yml" || fix2_bad=1
+grep -q 'CAP_SYS_PTRACE' "${ROOT_DIR}/mihomo.service" && fix2_bad=1
+grep -q 'StartLimitBurst' "${ROOT_DIR}/mihomo.service" || fix2_bad=1
+grep -q 'BASH_VERSINFO' "${ROOT_DIR}/install.sh" || fix2_bad=1
+grep -q 'BASH_VERSINFO' "${ROOT_DIR}/mihomo.sh" || fix2_bad=1
+grep -q 'respawn_max=5' "${ROOT_DIR}/mihomo.openrc" || fix2_bad=1
+if (( fix2_bad == 0 )); then ok '应该修批次静态守卫'; else bad '应该修批次守卫缺失'; fi
+
+# extract_script_version 能提取候选脚本版本（防升版替换改坏正则）
+{
+    fn_body "${ROOT_DIR}/mihomo.sh" extract_script_version
+} >"${tmp17}/extract-harness.sh"
+printf 'readonly SCRIPT_VERSION="9.8.7"\n' >"${tmp17}/candidate.sh"
+if [[ "$(bash -c 'source "$1"; extract_script_version "$2"' _ "${tmp17}/extract-harness.sh" "${tmp17}/candidate.sh" 2>/dev/null)" == "9.8.7" ]]; then
+    ok 'extract_script_version 提取版本'
+else
+    bad 'extract_script_version 提取失败'
+fi
 
 # 目录锁残留存活检查：持有者 pid 已死时清掉残留并抢锁成功
 mkdir -p "${tmp17}/lockhome/lock.d"

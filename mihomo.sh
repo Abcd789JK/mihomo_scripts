@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : mihomo.sh
 # desc   : mihomo 内核与订阅配置的交互式管理脚本
-# date   : 2026-12-18 21:09:27
+# date   : 2026-12-18 21:20:19
 # author : ChatGPT JK789
-# ver    : 2.6.29
+# ver    : 2.6.30
 # --------------------------------------------------
 
 # 与 install.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.29"
+readonly SCRIPT_VERSION="2.6.30"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -96,6 +96,7 @@ resolved_url=""        # resolve_url 的结果（全局返回，避免子 shell 
 race_winner=-1         # race_probe 胜出候选下标
 source_decided=0       # 1=本轮已测速/下载验证选源，后续下载不再重复探测
 source_decided_at=-600 # 选源结论时刻（SECONDS），超过 10 分钟重新探测，避免网络变化后用旧结论
+network_checked_at=-600 # check_network 上次探测时刻，60 秒内复用
 network_info_at=-60    # detect_network_info 上次执行时刻（SECONDS），10 秒内复用
 controller_secret=""   # 面板密钥，重置配置时重新生成
 secret_enabled=1       # 是否启用面板密钥：1=启用 0=禁用（由 ask_secret 决定）
@@ -183,6 +184,14 @@ kv() {
     local value="${2-}"
 
     printf '%s%s%s %s\n' "$COLOR_CYAN" "$label" "$COLOR_RESET" "$value"
+}
+
+# bash 4.4 以下空数组展开在 set -u 下报错，直接说明不支持
+require_bash_version() {
+    if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+        printf '需要 bash 4.4 或更高版本（当前 %s），请升级 bash 后重试\n' "$BASH_VERSION" >&2
+        exit 1
+    fi
 }
 
 # 清理登记的临时文件与自持目录锁
@@ -292,12 +301,21 @@ atomic_install() {
     local source_file="$1"
     local target_file="$2"
     local target_mode="${3:-644}"
-    local stage_file
+    local stage_file real_target
 
+    # 目标是目录时 mv 会把文件塞进目录还报成功，必须拒绝
+    [[ -d "$target_file" && ! -L "$target_file" ]] && return 1
+    # 符号链接保留链接本身，写到它指向的真实文件
+    if [[ -L "$target_file" ]]; then
+        real_target=$(readlink -f "$target_file" 2>/dev/null || true)
+        [[ -n "$real_target" ]] && target_file="$real_target"
+    fi
+    [[ -d "$target_file" ]] && return 1
     # mktemp 保证临时文件与目标同目录（同一文件系统），mv 才是原子替换。
     if ! stage_file="$(mktemp "$(dirname "$target_file")/.$(basename "$target_file").XXXXXX" 2>/dev/null)"; then
         return 1
     fi
+    tmp_files+=("$stage_file")
     if ! cp -f -- "$source_file" "$stage_file" 2>/dev/null; then
         rm -f -- "$stage_file"
         return 1
@@ -477,7 +495,13 @@ service_is_active() {
             ;;
         openrc)
             [[ -f /run/mihomo.pid ]] && pid=$(cat /run/mihomo.pid 2>/dev/null || true)
-            [[ -n "$pid" && -d "/proc/${pid}" ]]
+            [[ "$pid" =~ ^[0-9]+$ && -d "/proc/${pid}" ]] || return 1
+            # pid 可能已被复用：能读到 exe 时必须对得上，读不到才退回存在性判断
+            local exe="" bin_real=""
+            exe=$(readlink "/proc/${pid}/exe" 2>/dev/null || true)
+            bin_real=$(readlink -f "$BIN_FILE" 2>/dev/null || printf '%s' "$BIN_FILE")
+            [[ -z "$exe" || "$exe" == "$BIN_FILE" || "$exe" == "${BIN_FILE} (deleted)" \
+                || "$exe" == "$bin_real" || "$exe" == "${bin_real} (deleted)" ]]
             ;;
         *)
             return 1
@@ -532,7 +556,7 @@ service_is_enabled() {
             ;;
         openrc)
             out=$(rc-status default 2>/dev/null || true)
-            [[ "$out" == *mihomo* ]]
+            grep -Eq '(^|[[:space:]])mihomo([[:space:]]|$)' <<<"$out"
             ;;
         *)
             return 1
@@ -545,9 +569,12 @@ service_is_enabled() {
 # 取回内容写到标准输出：$1=URL $2=连接超时 $3=总超时。
 http_get() {
     if command_exists curl; then
-        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout "$2" --max-time "$3" "$1" 2>/dev/null
+        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout "$2" --max-time "$3" \
+            --max-filesize 2097152 "$1" 2>/dev/null
+    elif command_exists timeout; then
+        timeout "$3" wget -qO- --timeout="$3" -t 1 "$1" 2>/dev/null | head -c 2097152
     else
-        wget -qO- --timeout="$3" -t 1 "$1" 2>/dev/null
+        wget -qO- --timeout="$3" -t 1 "$1" 2>/dev/null | head -c 2097152
     fi
 }
 
@@ -559,7 +586,25 @@ http_download() {
         curl -fL --proto '=https' --proto-redir '=https' --retry 2 --retry-delay 2 --connect-timeout 10 --max-time "$3" \
             --speed-limit 1024 --speed-time 60 "${size_opt[@]}" -sS -o "$2" "$1" 9>&-
     else
-        wget -q --tries=2 --timeout=30 -O "$2" "$1" 9>&-
+        local cap="${4:-0}" rc=0 size
+        if (( cap > 0 )); then
+            if command_exists timeout; then
+                timeout "$3" wget -qO- --tries=1 --timeout=30 "$1" 2>/dev/null 9>&- | head -c $((cap + 1)) >"$2" || rc=$?
+            else
+                wget -qO- --tries=1 --timeout=30 "$1" 2>/dev/null 9>&- | head -c $((cap + 1)) >"$2" || rc=$?
+            fi
+            size=$(wc -c <"$2" 2>/dev/null || printf '0')
+            if (( size > cap )); then
+                rm -f -- "$2"
+                return 1
+            fi
+            return "$rc"
+        fi
+        if command_exists timeout; then
+            timeout "$3" wget -q --tries=2 --timeout=30 -O "$2" "$1" 9>&-
+        else
+            wget -q --tries=2 --timeout=30 -O "$2" "$1" 9>&-
+        fi
     fi
 }
 
@@ -591,10 +636,15 @@ http_range_size() { # $1=URL $2=字节数 $3=总超时
     tmp=$(mktemp 2>/dev/null) || { printf '0'; return 0; }
     if command_exists curl; then
         curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time "$3" --range "0-${last}" \
-            -o "$tmp" "$1" 2>/dev/null || true
+            "$1" 2>/dev/null | head -c "$2" >"$tmp" || true
     else
-        wget -q --timeout="$3" -t 1 --header="Range: bytes=0-${last}" \
-            -O "$tmp" "$1" 2>/dev/null || true
+        if command_exists timeout; then
+            timeout "$3" wget -qO- --timeout="$3" -t 1 --header="Range: bytes=0-${last}" \
+                "$1" 2>/dev/null | head -c "$2" >"$tmp" || true
+        else
+            wget -qO- --timeout="$3" -t 1 --header="Range: bytes=0-${last}" \
+                "$1" 2>/dev/null | head -c "$2" >"$tmp" || true
+        fi
     fi
     n=$(wc -c <"$tmp" 2>/dev/null) || n=0
     rm -f -- "$tmp"
@@ -708,6 +758,11 @@ race_probe() { # $1=探测函数 其余=候选 URL
 
 # 探测直连，三目标竞速
 check_network() {
+    # 60 秒内复用结论，避免一次操作里重复探测
+    if (( SECONDS - network_checked_at < 60 )); then
+        return 0
+    fi
+    network_checked_at="$SECONDS"
     # 重新探测清旧选源结论
     source_decided=0
     url_prefix=""
@@ -1044,11 +1099,28 @@ fetch_latest_version() { # 校验 null 与空值
     fi
 
     log_info "API 不可用，改用 releases/latest 重定向获取版本号..."
-    tag=$(http_redirect "https://github.com/MetaCubeX/mihomo/releases/latest" 20)
-    if [[ -z "$tag" ]]; then
+    tag=""
+    # 已知直连不通时先走镜像，不白等直连超时
+    if [[ "$use_cdn" == "true" ]]; then
         for m in "${MIRRORS[@]}"; do
             tag=$(http_redirect "${m}/https://github.com/MetaCubeX/mihomo/releases/latest" 20)
-            [[ -n "$tag" ]] && break
+            # 重定向到垃圾地址不算数，继续试下一个
+            if [[ "${tag##*/}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                break
+            fi
+            tag=""
+        done
+    fi
+    if [[ -z "$tag" ]]; then
+        tag=$(http_redirect "https://github.com/MetaCubeX/mihomo/releases/latest" 20)
+    fi
+    if [[ -z "$tag" && "$use_cdn" != "true" ]]; then
+        for m in "${MIRRORS[@]}"; do
+            tag=$(http_redirect "${m}/https://github.com/MetaCubeX/mihomo/releases/latest" 20)
+            if [[ "${tag##*/}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                break
+            fi
+            tag=""
         done
     fi
     tag=${tag##*/}
@@ -1183,7 +1255,7 @@ detect_network_info() {
     while read -r iface cidr; do
         [[ -n "$iface" && -n "$cidr" ]] || continue
         case "$iface" in
-            lo|lo:*|Meta|meta|tun*|utun*|tap*|wg*|docker*|veth*|br-*|virbr*|cni*|flannel*)
+            lo|lo:*|Meta|meta|tun*|utun*|tap*|wg*|docker*|veth*|br-*|virbr*|cni*|flannel*|tailscale*|podman*|zt*)
                 continue
                 ;;
         esac
@@ -1202,7 +1274,7 @@ detect_network_info() {
     while read -r iface cidr; do
         [[ -n "$iface" && -n "$cidr" ]] || continue
         case "$iface" in
-            lo|lo:*|Meta|meta|tun*|utun*|tap*|wg*|docker*|veth*|br-*|virbr*|cni*|flannel*)
+            lo|lo:*|Meta|meta|tun*|utun*|tap*|wg*|docker*|veth*|br-*|virbr*|cni*|flannel*|tailscale*|podman*|zt*)
                 continue
                 ;;
         esac
@@ -1214,7 +1286,7 @@ detect_network_info() {
 
 # 校验 mihomo 是否已安装。
 check_installation() {
-    if [[ ! -f "$BIN_FILE" ]]; then
+    if [[ ! -x "$BIN_FILE" ]]; then
         log_error "未检测到 mihomo，请先执行安装"
         return 1
     fi
@@ -1850,12 +1922,14 @@ apply_config() { # $1=备份路径 $2=preserve 时服务原本停止就不拉起
 }
 
 # 校验通过才原子替换配置并重启
-commit_config() { # $1=新文件 $2=备份路径 $3=描述
-    local new="$1" bak="$2" desc="$3"
+commit_config() { # $1=新文件 $2=忽略（兼容旧调用） $3=描述
+    local new="$1" bak="" desc="$3"
     if ! config_test "$new"; then
         log_error "${desc}失败：新配置未通过校验，现有配置未改动"
         return 1
     fi
+    # 校验通过、替换之前才备份：取消或失败不覆盖上一份好备份
+    bak=$(backup_config) || { log_error "${desc}失败：配置备份失败，现有配置未改动"; return 1; }
     if ! atomic_install "$new" "$CONFIG_FILE" 600; then
         log_error "${desc}失败：无法写入配置"
         return 1
@@ -1876,13 +1950,14 @@ read_subscription() { # $1=序号
             log_warn "订阅链接不能为空"
             continue
         fi
-        if ! grep -Eq '^https?://[^[:space:]"]+$' <<<"$url"; then
+        if [[ "$url" =~ [[:cntrl:]] ]] || ! grep -Eq '^https?://[^[:space:]"]+$' <<<"$url"; then
             log_warn "订阅链接格式不正确（需以 http:// 或 https:// 开头，且不含空格与引号）"
             continue
         fi
         break
     done
     read_input name "${COLOR_CYAN}请输入机场名称（留空使用默认名）： ${COLOR_RESET}"
+    name=$(printf '%s' "$name" | tr -d '[:cntrl:]')
     [[ -z "$name" ]] && name="机场${idx}"
 
     printf '  provider_%02d:\n' "$idx"
@@ -2046,14 +2121,14 @@ add_provider() {
         return 1
     fi
 
-    local bak block_file tmp idx ans block="" before
-    bak=$(backup_config) || return 1
+    local bak="" block_file tmp idx ans block="" before sub_block
     before=$(count_providers)
     idx=$(next_provider_index)
     log_info "当前共有 ${before} 个订阅，新增编号从 $(printf '%02d' "$idx") 开始"
 
     while true; do
-        block+=$(read_subscription "$idx")
+        sub_block=$(read_subscription "$idx") || { log_error "输入已中断，未添加订阅（现有配置未改动）"; return 1; }
+        block+="$sub_block"
         block+=$'\n'
         idx=$((idx + 1))
         read_input ans "${COLOR_CYAN}是否继续添加？回车继续，输入 n/N 结束： ${COLOR_RESET}"
@@ -2081,17 +2156,17 @@ modify_provider() {
 
     # 选号在前、备份在后：订阅为空时 select_provider 直接返回，不产生无用备份
     select_provider "修改" || return 1
-    local bak url name tmp target="$provider_target"
-    bak=$(backup_config) || return 1
+    local bak="" url name tmp target="$provider_target"
 
     while true; do
         read_input url "${COLOR_CYAN}新的订阅链接： ${COLOR_RESET}"
-        if grep -Eq '^https?://[^[:space:]"]+$' <<<"$url"; then
+        if [[ ! "$url" =~ [[:cntrl:]] ]] && grep -Eq '^https?://[^[:space:]"]+$' <<<"$url"; then
             break
         fi
         log_warn "订阅链接格式不正确"
     done
     read_input name "${COLOR_CYAN}新的机场名称（留空保留原名）： ${COLOR_RESET}"
+    name=$(printf '%s' "$name" | tr -d '[:cntrl:]')
 
     tmp=$(mktemp "${ROOT_DIR}/.config.XXXXXX")
     tmp_files+=("$tmp")
@@ -2144,7 +2219,6 @@ modify_provider() {
                 }
             }
             if (url_idx == 0) exit 3
-            if (name != "" && prefix_idx == 0 && override_idx == 0 && url_idx == 0) exit 4
         }
     ' "$CONFIG_FILE" >"$tmp" || rc=$?
 
@@ -2226,10 +2300,13 @@ delete_provider() {
         return 1
     fi
 
-    local bak tmp tmp2 target
-    bak=$(backup_config) || return 1
+    local bak="" tmp tmp2 target
     select_provider "删除" || return 1
     target="$provider_target"
+    if ! confirm "确认删除订阅 $(printf '%02d' "$provider_num")？[y/N]：" "n"; then
+        log_warn "已取消删除"
+        return 0
+    fi
 
     tmp=$(mktemp "${ROOT_DIR}/.config.XXXXXX")
     tmp_files+=("$tmp")
@@ -2292,9 +2369,7 @@ reset_config() {
     fi
     ask_secret
 
-    local bak idx=1 ans block="" block_file tmp merged
-    bak=$(backup_config) || return 1
-    [[ -n "$bak" ]] && log_success "原配置已备份：${bak}"
+    local bak="" idx=1 ans block="" block_file tmp merged sub_block
 
     check_network
     tmp=$(mktemp "${ROOT_DIR}/.config.XXXXXX")
@@ -2316,7 +2391,8 @@ reset_config() {
     fi
 
     while true; do
-        block+=$(read_subscription "$idx")
+        sub_block=$(read_subscription "$idx") || { log_error "输入已中断，未添加订阅（现有配置未改动）"; return 1; }
+        block+="$sub_block"
         block+=$'\n'
         idx=$((idx + 1))
         read_input ans "${COLOR_CYAN}是否继续添加？回车继续，输入 n/N 结束： ${COLOR_RESET}"
@@ -2368,7 +2444,7 @@ secret_set() { # $1=on|off|reset
         log_error "配置文件不存在：${CONFIG_FILE}，请先重新安装或恢复配置"
         return 1
     fi
-    local action="$1" tmp bak
+    local action="$1" tmp
     tmp=$(mktemp "${ROOT_DIR}/.config.XXXXXX")
     tmp_files+=("$tmp")
     cp -f -- "$CONFIG_FILE" "$tmp" || { log_error "读取现有配置失败，已中止"; return 1; }
@@ -2377,8 +2453,7 @@ secret_set() { # $1=on|off|reset
         on|reset)
             strip_controller_secret "$tmp" || return 1
             ensure_controller_secret "$tmp" >/dev/null || return 1
-            bak=$(backup_config) || return 1
-            commit_config "$tmp" "$bak" "面板密钥" || return 1
+            commit_config "$tmp" "" "面板密钥" || return 1
             # 密钥只上屏：kv 是纯 printf，不写文件也不经日志输出
             kv "面板密钥" "${COLOR_GREEN}${controller_secret}${COLOR_RESET}"
             ;;
@@ -2389,8 +2464,7 @@ secret_set() { # $1=on|off|reset
                 return 0
             fi
             strip_controller_secret "$tmp" || return 1
-            bak=$(backup_config) || return 1
-            commit_config "$tmp" "$bak" "移除面板密钥" || return 1
+            commit_config "$tmp" "" "移除面板密钥" || return 1
             warn_secret_disabled
             ;;
         *)
@@ -2398,6 +2472,13 @@ secret_set() { # $1=on|off|reset
             return 1
             ;;
     esac
+}
+
+# 清一天前残留的本脚本临时文件（含订阅/密钥，不能长期留）
+sweep_stale_temps() {
+    [[ -d "$ROOT_DIR" ]] || return 0
+    find "$ROOT_DIR" -maxdepth 1 -type f \( -name '.config.*' -o -name '.block.*' -o -name '.svc.*' -o -name '.secret.*' -o -name '.version.*' -o -name '.mihomo.*' \) \
+        -mmin +1440 -delete 2>/dev/null || true
 }
 
 # 交互式管理面板密钥。
@@ -2415,16 +2496,14 @@ manage_secret() {
     fi
     kv "面板地址" "${COLOR_GREEN}$(panel_url)${COLOR_RESET}"
     hr
-    printf '%s\n' "${COLOR_GREEN}1${COLOR_RESET}. 生成新密钥"
+    printf '%s\n' "${COLOR_GREEN}1${COLOR_RESET}. 生成新密钥（已有密钥则更换）"
     printf '%s\n' "${COLOR_GREEN}2${COLOR_RESET}. 移除密钥"
-    printf '%s\n' "${COLOR_GREEN}3${COLOR_RESET}. 重新生成密钥"
     hr
 
-    read_input choice "${COLOR_CYAN}请输入选项 [1/2/3]： ${COLOR_RESET}"
+    read_input choice "${COLOR_CYAN}请输入选项 [1/2]： ${COLOR_RESET}"
     case "$choice" in
         1) secret_set on ;;
         2) secret_set off ;;
-        3) secret_set reset ;;
         *) log_warn "无效选项"; return 1 ;;
     esac
 }
@@ -2589,7 +2668,21 @@ fetch_mihomo_binary() { # $1=已查到的版本号（可选）
         log_error "压缩包完整性校验失败"
         return 1
     fi
-    gunzip -f "$gz" || { log_error "解压失败"; return 1; }
+    # 流式解压截断防压缩炸弹填盘：内核正常几十 MB，256MB 已是宽放
+    local bin_size gz_rc=0
+    gunzip -c "$gz" 2>/dev/null | head -c 268435457 >"${ROOT_DIR}/${base}" || gz_rc=$?
+    rm -f -- "$gz"
+    bin_size=$(wc -c <"${ROOT_DIR}/${base}" 2>/dev/null || printf '0')
+    if (( bin_size > 268435456 )); then
+        rm -f -- "${ROOT_DIR}/${base}"
+        log_error "解压后内核异常过大，已中止"
+        return 1
+    fi
+    if (( gz_rc != 0 )); then
+        rm -f -- "${ROOT_DIR}/${base}"
+        log_error "解压失败"
+        return 1
+    fi
 
     if [[ ! -f "${ROOT_DIR}/${base}" ]]; then
         log_error "解压后未找到可执行文件：${base}"
@@ -2832,7 +2925,10 @@ switch_version() {
                 log_warn "当前已是内核正式版，无需重复操作"
                 return 0
             fi
-            log_info "准备切换到内核正式版"
+            if ! confirm "确认切换到内核正式版？服务会短暂中断 [y/N]：" "n"; then
+                log_warn "已取消切换"
+                return 0
+            fi
             download_and_install stable
             ;;
         2)
@@ -2840,7 +2936,10 @@ switch_version() {
                 log_warn "当前已是内核测试版，无需重复操作"
                 return 0
             fi
-            log_info "准备切换到内核测试版"
+            if ! confirm "确认切换到内核测试版？服务会短暂中断 [y/N]：" "n"; then
+                log_warn "已取消切换"
+                return 0
+            fi
             download_and_install alpha
             ;;
         *) log_warn "无效选项" ;;
@@ -2904,6 +3003,7 @@ uninstall_mihomo() {
         return 0
     fi
     log_warn "卸载将删除 ${ROOT_DIR} 下全部内容（含配置文件与订阅）"
+    [[ -d "$old" ]] && log_warn "暂存的旧目录也会一并删除（含可能的旧配置）：${old}"
     if ! confirm "确认卸载 mihomo？[y/N]：" "n"; then
         log_warn "已取消卸载"
         return 0
@@ -2917,7 +3017,11 @@ uninstall_mihomo() {
     # 先保留订阅再动服务，防半卸载
     if [[ "$keep_config" == "y" ]]; then
         keep_path="$(dirname "$ROOT_DIR")/mihomo-config.yaml.bak"
-        if ! cp -f -- "$CONFIG_FILE" "$keep_path" 2>/dev/null || ! chmod 600 "$keep_path" 2>/dev/null; then
+        if [[ -f "$keep_path" ]] && ! confirm "保留文件已存在，覆盖 ${keep_path}？[y/N]：" "n"; then
+            log_warn "已取消卸载（保留文件未覆盖）"
+            return 0
+        fi
+        if ! atomic_install "$CONFIG_FILE" "$keep_path" 600; then
             log_error "订阅配置保留失败，已中止卸载（服务与原配置均未改动）"
             log_info "请检查磁盘空间与 ${keep_path} 是否可写，处理后再卸载"
             return 1
@@ -2979,13 +3083,12 @@ uninstall_mihomo() {
     fi
     # 重装时暂存的旧目录（成功安装后也会保留，可能含用户旧配置），随卸载一并清除
     if [[ -d "$old" ]]; then
-        log_warn "将一并删除暂存的旧目录（含可能的旧配置）：${old}"
         rm -rf -- "$old" || failures=$((failures + 1))
         log_info "已移除暂存目录：${old}"
     fi
     if [[ -f "$SYSCTL_FILE" ]]; then
         rm -f -- "$SYSCTL_FILE" || failures=$((failures + 1))
-        log_warn "已移除 ${SYSCTL_FILE}（如需保留 IP 转发请自行恢复）"
+        log_warn "已移除 ${SYSCTL_FILE}（运行时 IP 转发仍开着，重启后失效；如需保留请自行恢复配置）"
     fi
     # 旧 sysctl 只删本脚本两行
     clean_legacy_sysctl "$SYSCTL_FILE_LEGACY" || failures=$((failures + 1))
@@ -3007,7 +3110,7 @@ uninstall_mihomo() {
 # 判断三段式 SemVer
 is_semver() {
     # 后缀只允许一段标识符（可含点号），拒绝 -beta-beta 这类重复后缀。
-    [[ "${1:-}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z][0-9A-Za-z.]*)?$ ]]
+    [[ "${1:-}" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-[0-9A-Za-z][0-9A-Za-z.]*)?$ ]]
 }
 
 # SemVer 比较，输出 1/0/-1
@@ -3231,28 +3334,37 @@ update_shell() {
         return 1
     fi
 
-    if ! comparison="$(compare_semver "$remote_version" "$SCRIPT_VERSION")"; then
-        log_error "版本号无法比较（远端 ${remote_version}，本地 ${SCRIPT_VERSION}），更新取消"
+    # 与已装脚本比，不只跟当前运行的这份比：拿旧副本运行时不能把已装新版降回去
+    local local_version="$SCRIPT_VERSION" installed_now=""
+    if [[ -f "$SHELL_FILE" ]]; then
+        installed_now=$(extract_script_version "$SHELL_FILE" 2>/dev/null || true)
+        if [[ -n "$installed_now" ]] \
+            && [[ "$(compare_semver "$installed_now" "$local_version" 2>/dev/null || printf '0')" == "1" ]]; then
+            local_version="$installed_now"
+        fi
+    fi
+    if ! comparison="$(compare_semver "$remote_version" "$local_version")"; then
+        log_error "版本号无法比较（远端 ${remote_version}，本地 ${local_version}），更新取消"
         return 1
     fi
     case "$comparison" in
         0)
-            log_info "当前已是最新版本（${SCRIPT_VERSION}）"
+            log_info "当前已是最新版本（${local_version}）"
             return 0
             ;;
         -1)
-            log_warn "远端版本 ${remote_version} 低于本地 ${SCRIPT_VERSION}，已阻止降级"
+            log_warn "远端版本 ${remote_version} 低于本地 ${local_version}，已阻止降级"
             return 1
             ;;
     esac
 
-    log_info "发现新版本：${remote_version}（当前 ${SCRIPT_VERSION}）"
+    log_info "发现新版本：${remote_version}（当前 ${local_version}）"
     if ! confirm "是否更新管理脚本？[y/N]：" "n"; then
         log_warn "已取消更新"
         return 0
     fi
 
-    if ! cp -f -- "$SHELL_FILE" "${SHELL_FILE}.bak" 2>/dev/null; then
+    if [[ -f "$SHELL_FILE" ]] && ! cp -f -- "$SHELL_FILE" "${SHELL_FILE}.bak" 2>/dev/null; then
         log_error "备份现有脚本失败，更新取消"
         return 1
     fi
@@ -3365,6 +3477,7 @@ menu() {
 
 # 入口：交互菜单，无子命令
 main() {
+    require_bash_version
     # 颜色必须在任何日志、菜单和分隔线输出之前完成初始化。
     setup_colors
 
@@ -3375,6 +3488,7 @@ main() {
 
     detect_distro
     acquire_lock
+    sweep_stale_temps
 
     menu
 }

@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : install.sh
 # desc   : 一键安装 mihomo 内核、系统服务与管理面板并生成订阅配置
-# date   : 2026-12-18 21:09:27
+# date   : 2026-12-18 21:20:19
 # author : ChatGPT JK789
-# ver    : 2.6.29
+# ver    : 2.6.30
 # --------------------------------------------------
 
 # 与 mihomo.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.29"
+readonly SCRIPT_VERSION="2.6.30"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -89,6 +89,7 @@ resolved_url=""        # resolve_url 的结果（全局返回，避免子 shell 
 race_winner=-1         # race_probe 胜出候选下标
 source_decided=0       # 1=本轮已测速/下载验证选源，后续下载不再重复探测
 source_decided_at=-600 # 选源结论时刻（SECONDS），超过 10 分钟重新探测，避免网络变化后用旧结论
+network_checked_at=-600 # check_network 上次探测时刻，60 秒内复用
 network_info_at=-60    # detect_network_info 上次执行时刻（SECONDS），10 秒内复用
 controller_secret=""   # 面板密钥，安装时本地生成并写入配置
 secret_enabled=1       # 是否启用面板密钥：1=启用 0=禁用（由 ask_secret 决定）
@@ -176,6 +177,14 @@ kv() {
     local value="${2-}"
 
     printf '%s%s%s %s\n' "$COLOR_CYAN" "$label" "$COLOR_RESET" "$value"
+}
+
+# bash 4.4 以下空数组展开在 set -u 下报错，直接说明不支持
+require_bash_version() {
+    if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+        printf '需要 bash 4.4 或更高版本（当前 %s），请升级 bash 后重试\n' "$BASH_VERSION" >&2
+        exit 1
+    fi
 }
 
 # 清理登记的临时文件与自持目录锁
@@ -351,12 +360,21 @@ atomic_install() {
     local source_file="$1"
     local target_file="$2"
     local target_mode="${3:-644}"
-    local stage_file
+    local stage_file real_target
 
+    # 目标是目录时 mv 会把文件塞进目录还报成功，必须拒绝
+    [[ -d "$target_file" && ! -L "$target_file" ]] && return 1
+    # 符号链接保留链接本身，写到它指向的真实文件
+    if [[ -L "$target_file" ]]; then
+        real_target=$(readlink -f "$target_file" 2>/dev/null || true)
+        [[ -n "$real_target" ]] && target_file="$real_target"
+    fi
+    [[ -d "$target_file" ]] && return 1
     # mktemp 保证临时文件与目标同目录（同一文件系统），mv 才是原子替换。
     if ! stage_file="$(mktemp "$(dirname "$target_file")/.$(basename "$target_file").XXXXXX" 2>/dev/null)"; then
         return 1
     fi
+    tmp_files+=("$stage_file")
     if ! cp -f -- "$source_file" "$stage_file" 2>/dev/null; then
         rm -f -- "$stage_file"
         return 1
@@ -686,9 +704,12 @@ install_dependencies() {
 # 取回内容写到标准输出：$1=URL $2=连接超时 $3=总超时。
 http_get() {
     if command_exists curl; then
-        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout "$2" --max-time "$3" "$1" 2>/dev/null
+        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout "$2" --max-time "$3" \
+            --max-filesize 2097152 "$1" 2>/dev/null
+    elif command_exists timeout; then
+        timeout "$3" wget -qO- --timeout="$3" -t 1 "$1" 2>/dev/null | head -c 2097152
     else
-        wget -qO- --timeout="$3" -t 1 "$1" 2>/dev/null
+        wget -qO- --timeout="$3" -t 1 "$1" 2>/dev/null | head -c 2097152
     fi
 }
 
@@ -700,7 +721,25 @@ http_download() {
         curl -fL --proto '=https' --proto-redir '=https' --retry 2 --retry-delay 2 --connect-timeout 10 --max-time "$3" \
             --speed-limit 1024 --speed-time 60 "${size_opt[@]}" -sS -o "$2" "$1" 9>&-
     else
-        wget -q --tries=2 --timeout=30 -O "$2" "$1" 9>&-
+        local cap="${4:-0}" rc=0 size
+        if (( cap > 0 )); then
+            if command_exists timeout; then
+                timeout "$3" wget -qO- --tries=1 --timeout=30 "$1" 2>/dev/null 9>&- | head -c $((cap + 1)) >"$2" || rc=$?
+            else
+                wget -qO- --tries=1 --timeout=30 "$1" 2>/dev/null 9>&- | head -c $((cap + 1)) >"$2" || rc=$?
+            fi
+            size=$(wc -c <"$2" 2>/dev/null || printf '0')
+            if (( size > cap )); then
+                rm -f -- "$2"
+                return 1
+            fi
+            return "$rc"
+        fi
+        if command_exists timeout; then
+            timeout "$3" wget -q --tries=2 --timeout=30 -O "$2" "$1" 9>&-
+        else
+            wget -q --tries=2 --timeout=30 -O "$2" "$1" 9>&-
+        fi
     fi
 }
 
@@ -732,10 +771,15 @@ http_range_size() { # $1=URL $2=字节数 $3=总超时
     tmp=$(mktemp 2>/dev/null) || { printf '0'; return 0; }
     if command_exists curl; then
         curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 4 --max-time "$3" --range "0-${last}" \
-            -o "$tmp" "$1" 2>/dev/null || true
+            "$1" 2>/dev/null | head -c "$2" >"$tmp" || true
     else
-        wget -q --timeout="$3" -t 1 --header="Range: bytes=0-${last}" \
-            -O "$tmp" "$1" 2>/dev/null || true
+        if command_exists timeout; then
+            timeout "$3" wget -qO- --timeout="$3" -t 1 --header="Range: bytes=0-${last}" \
+                "$1" 2>/dev/null | head -c "$2" >"$tmp" || true
+        else
+            wget -qO- --timeout="$3" -t 1 --header="Range: bytes=0-${last}" \
+                "$1" 2>/dev/null | head -c "$2" >"$tmp" || true
+        fi
     fi
     n=$(wc -c <"$tmp" 2>/dev/null) || n=0
     rm -f -- "$tmp"
@@ -849,6 +893,11 @@ race_probe() { # $1=探测函数 其余=候选 URL
 
 # 探测直连，三目标竞速
 check_network() {
+    # 60 秒内复用结论，避免一次操作里重复探测
+    if (( SECONDS - network_checked_at < 60 )); then
+        return 0
+    fi
+    network_checked_at="$SECONDS"
     # 重新探测清旧选源结论
     source_decided=0
     url_prefix=""
@@ -1101,7 +1150,7 @@ detect_network_info() {
     while read -r iface cidr; do
         [[ -n "$iface" && -n "$cidr" ]] || continue
         case "$iface" in
-            lo|lo:*|Meta|meta|tun*|utun*|tap*|wg*|docker*|veth*|br-*|virbr*|cni*|flannel*)
+            lo|lo:*|Meta|meta|tun*|utun*|tap*|wg*|docker*|veth*|br-*|virbr*|cni*|flannel*|tailscale*|podman*|zt*)
                 continue
                 ;;
         esac
@@ -1242,7 +1291,13 @@ service_is_active() {
             ;;
         openrc)
             [[ -f /run/mihomo.pid ]] && pid=$(cat /run/mihomo.pid 2>/dev/null || true)
-            [[ -n "$pid" && -d "/proc/${pid}" ]]
+            [[ "$pid" =~ ^[0-9]+$ && -d "/proc/${pid}" ]] || return 1
+            # pid 可能已被复用：能读到 exe 时必须对得上，读不到才退回存在性判断
+            local exe="" bin_real=""
+            exe=$(readlink "/proc/${pid}/exe" 2>/dev/null || true)
+            bin_real=$(readlink -f "$BIN_FILE" 2>/dev/null || printf '%s' "$BIN_FILE")
+            [[ -z "$exe" || "$exe" == "$BIN_FILE" || "$exe" == "${BIN_FILE} (deleted)" \
+                || "$exe" == "$bin_real" || "$exe" == "${bin_real} (deleted)" ]]
             ;;
         *)
             return 1
@@ -1381,11 +1436,28 @@ fetch_latest_version() { # 校验 null 与空值
     fi
 
     log_info "API 不可用，改用 releases/latest 重定向获取版本号..."
-    tag=$(http_redirect "https://github.com/MetaCubeX/mihomo/releases/latest" 20)
-    if [[ -z "$tag" ]]; then
+    tag=""
+    # 已知直连不通时先走镜像，不白等直连超时
+    if [[ "$use_cdn" == "true" ]]; then
         for m in "${MIRRORS[@]}"; do
             tag=$(http_redirect "${m}/https://github.com/MetaCubeX/mihomo/releases/latest" 20)
-            [[ -n "$tag" ]] && break
+            # 重定向到垃圾地址不算数，继续试下一个
+            if [[ "${tag##*/}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                break
+            fi
+            tag=""
+        done
+    fi
+    if [[ -z "$tag" ]]; then
+        tag=$(http_redirect "https://github.com/MetaCubeX/mihomo/releases/latest" 20)
+    fi
+    if [[ -z "$tag" && "$use_cdn" != "true" ]]; then
+        for m in "${MIRRORS[@]}"; do
+            tag=$(http_redirect "${m}/https://github.com/MetaCubeX/mihomo/releases/latest" 20)
+            if [[ "${tag##*/}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                break
+            fi
+            tag=""
         done
     fi
     tag=${tag##*/}
@@ -1682,7 +1754,21 @@ fetch_mihomo_binary() { # $1=已查到的版本号（可选）
         log_error "压缩包完整性校验失败"
         return 1
     fi
-    gunzip -f "$gz" || { log_error "解压失败"; return 1; }
+    # 流式解压截断防压缩炸弹填盘：内核正常几十 MB，256MB 已是宽放
+    local bin_size gz_rc=0
+    gunzip -c "$gz" 2>/dev/null | head -c 268435457 >"${ROOT_DIR}/${base}" || gz_rc=$?
+    rm -f -- "$gz"
+    bin_size=$(wc -c <"${ROOT_DIR}/${base}" 2>/dev/null || printf '0')
+    if (( bin_size > 268435456 )); then
+        rm -f -- "${ROOT_DIR}/${base}"
+        log_error "解压后内核异常过大，已中止"
+        return 1
+    fi
+    if (( gz_rc != 0 )); then
+        rm -f -- "${ROOT_DIR}/${base}"
+        log_error "解压失败"
+        return 1
+    fi
 
     if [[ ! -f "${ROOT_DIR}/${base}" ]]; then
         log_error "解压后未找到可执行文件：${base}"
@@ -1743,7 +1829,8 @@ install_service() {
 
     case "$init_sys" in
         systemd)
-            if ! grep -q '^\[Unit\]' "$tmp"; then
+            if ! grep -q '^\[Unit\]' "$tmp" || ! grep -q '^\[Service\]' "$tmp" \
+                || ! grep -q "^ExecStart=${BIN_FILE} " "$tmp" || ! grep -q '^\[Install\]' "$tmp"; then
                 log_error "systemd 单元文件格式异常，已保留原文件"
                 rm -f -- "$tmp"
                 return 1
@@ -1751,7 +1838,8 @@ install_service() {
             chmod 644 "$tmp"
             ;;
         openrc)
-            if ! grep -q '^#!' "$tmp"; then
+            if ! grep -q '^#!' "$tmp" || ! grep -q "^command=\"${BIN_FILE}\"" "$tmp" \
+                || ! grep -q '^pidfile=' "$tmp"; then
                 log_error "OpenRC 服务文件格式异常，已保留原文件"
                 rm -f -- "$tmp"
                 return 1
@@ -1759,6 +1847,11 @@ install_service() {
             chmod 755 "$tmp"
             ;;
     esac
+
+    # 旧服务文件与新版不同时留一份 .bak，方便对照回滚
+    if [[ -f "$dest" ]] && ! cmp -s "$tmp" "$dest"; then
+        cp -f -- "$dest" "${dest}.bak" 2>/dev/null || log_warn "旧服务文件备份失败：${dest}.bak"
+    fi
 
     if ! mv -f -- "$tmp" "$dest"; then
         log_error "写入 ${dest} 失败（原文件保持不变）"
@@ -1933,13 +2026,14 @@ read_subscription() { # $1=序号
             log_warn "订阅链接不能为空"
             continue
         fi
-        if ! grep -Eq '^https?://[^[:space:]"]+$' <<<"$url"; then
+        if [[ "$url" =~ [[:cntrl:]] ]] || ! grep -Eq '^https?://[^[:space:]"]+$' <<<"$url"; then
             log_warn "订阅链接格式不正确（需以 http:// 或 https:// 开头，且不含空格与引号）"
             continue
         fi
         break
     done
     read_input name "${COLOR_CYAN}请输入机场名称（留空使用默认名）： ${COLOR_RESET}"
+    name=$(printf '%s' "$name" | tr -d '[:cntrl:]')
     [[ -z "$name" ]] && name="机场${idx}"
 
     printf '  provider_%02d:\n' "$idx"
@@ -2424,12 +2518,9 @@ extract_providers() { # $1=配置文件；无该段时输出为空
 
 # 交互收集订阅并写入配置文件；重装时保留现有订阅，不再要求重新输入。
 config_mihomo() {
-    local bak idx=1 ans block="" block_file base merged keep=0 old_secret=""
+    local bak idx=1 ans block="" sub_block block_file base merged keep=0 old_secret=""
 
     ask_secret
-
-    bak=$(backup_config) || die "配置备份失败，已中止"
-    [[ -n "$bak" ]] && log_success "原配置已备份：${bak}"
 
     # 覆盖安装保留订阅
     if (( keep_existing )) && [[ -f "$CONFIG_FILE" ]]; then
@@ -2463,7 +2554,8 @@ config_mihomo() {
         log_success "已保留 ${keep} 个订阅"
     else
         while true; do
-            block+=$(read_subscription "$idx")
+            sub_block=$(read_subscription "$idx") || die "输入已中断，安装取消（现有配置未改动）"
+            block+="$sub_block"
             block+=$'\n'
             idx=$((idx + 1))
             read_input ans "${COLOR_CYAN}是否继续添加订阅？回车继续，输入 n/N 结束： ${COLOR_RESET}"
@@ -2492,6 +2584,12 @@ config_mihomo() {
         return 1
     fi
 
+    # 校验通过、替换之前才备份；选了不保留就不生成 .bak
+    bak=""
+    if (( keep_existing )) || [[ ! -f "$CONFIG_FILE" ]]; then
+        bak=$(backup_config) || { log_error "配置备份失败，已中止（现有配置未改动）"; return 1; }
+        [[ -n "$bak" ]] && log_success "原配置已备份：${bak}"
+    fi
     if ! atomic_install "$merged" "$CONFIG_FILE" 600; then
         log_error "写入配置失败（现有配置未改动）"
         return 1
@@ -2506,9 +2604,6 @@ config_mihomo() {
 install_default_config_only() {
     local base bak old_secret=""
     ask_secret
-
-    bak=$(backup_config) || { log_error "配置备份失败，已中止"; return 1; }
-    [[ -n "$bak" ]] && log_success "原配置已备份：${bak}"
 
     # 保留安装沿用旧密钥
     if (( keep_existing )) && [[ -f "$CONFIG_FILE" ]]; then
@@ -2535,6 +2630,11 @@ install_default_config_only() {
         return 1
     fi
 
+    bak=""
+    if (( keep_existing )) || [[ ! -f "$CONFIG_FILE" ]]; then
+        bak=$(backup_config) || { log_error "配置备份失败，已中止（现有配置未改动）"; return 1; }
+        [[ -n "$bak" ]] && log_success "原配置已备份：${bak}"
+    fi
     if ! atomic_install "$base" "$CONFIG_FILE" 600; then
         log_error "写入默认配置失败（现有配置未改动）"
         return 1
@@ -2601,10 +2701,7 @@ prepare_dirs() {
             fi
         fi
 
-        if (( keep_existing )); then
-            bak=$(backup_config) || die "配置备份失败，已中止安装"
-            [[ -n "$bak" ]] && log_success "原配置已备份：${bak}"
-        else
+        if (( ! keep_existing )); then
             log_warn "不保留现有配置：将直接覆盖，不生成 .bak 备份"
         fi
 
@@ -2853,6 +2950,7 @@ choose_channel() {
 
 # 脚本入口。
 main() {
+    require_bash_version
     # 颜色必须在任何日志、菜单和分隔线输出之前完成初始化。
     setup_colors
     parse_args "$@"
