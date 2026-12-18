@@ -52,7 +52,7 @@ jobs:
       contents: read
     steps:
       - name: 检出代码
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'push' && github.sha || (inputs.mode == 'backfill' && inputs.tag || 'main') }}
 
@@ -79,7 +79,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: 检出代码（含全部历史与 Tag）
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # push 事件固定检出触发提交（Tag 必须指向它）；手动补建时检出 main 再切到目标 Tag
           ref: ${{ github.event_name == 'push' && github.sha || 'main' }}
