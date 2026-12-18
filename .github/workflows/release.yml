@@ -46,7 +46,7 @@ jobs:
   # 发版前置检查：smoke + ShellCheck，红了不发版
   verify:
     name: verify
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -75,7 +75,7 @@ jobs:
   release:
     name: publish release
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - name: 检出代码（含全部历史与 Tag）

@@ -20,7 +20,7 @@ jobs:
   # 阻塞性检查（required status check）
   smoke:
     name: smoke
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - name: 检出代码
@@ -32,7 +32,7 @@ jobs:
   # 阻塞性检查（required status check）
   shellcheck:
     name: shellcheck
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - name: 检出代码
