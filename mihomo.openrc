@@ -1,6 +1,6 @@
 #!/sbin/openrc-run
 
-# mihomo OpenRC 服务，放 /etc/init.d/，开机启动：rc-update add mihomo
+# mihomo OpenRC 服务，放 /etc/init.d/，开机启动：rc-update add mihomo default
 
 supervisor=supervise-daemon
 name="mihomo"
@@ -10,6 +10,7 @@ command="/root/mihomo/mihomo"
 command_args="-d /root/mihomo"
 pidfile="/run/mihomo.pid"
 
+# supervisor 模式下忽略，回退 start-stop-daemon 时才用
 command_background=true
 
 # 崩溃 5 秒后拉起，60 秒内最多 5 次，与 systemd 启动限流对齐
@@ -18,10 +19,10 @@ respawn_max=5
 respawn_period=60
 
 # 内核日志转发 syslog（不转发会被 supervise-daemon 丢弃）
-output_logger="logger -t mihomo"
-error_logger="logger -t mihomo"
+output_logger="/usr/bin/logger -t mihomo"
+error_logger="/usr/bin/logger -t mihomo"
 
 depend() {
     need net
-    after net
+    after syslog sysctl nftables
 }

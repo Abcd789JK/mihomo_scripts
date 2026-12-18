@@ -51,3 +51,19 @@ jobs:
         run: |
           find . -name '*.sh' -not -path './.git/*' -print0 \
             | xargs -0 -r shellcheck -S warning -x
+
+  # Alpine/BusyBox 兼容：smoke 在 Alpine 容器里再跑一遍
+  smoke-alpine:
+    name: smoke-alpine
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    container: alpine:3.25
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 安装依赖并运行静态自检
+        run: |
+          apk add --no-cache bash curl jq unzip gzip nftables \
+            iproute2 procps-ng util-linux-misc
+          bash tests/smoke.sh

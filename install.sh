@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : install.sh
 # desc   : 一键安装 mihomo 内核、系统服务与管理面板并生成订阅配置
-# date   : 2026-12-18 21:51:47
+# date   : 2026-12-18 22:19:01
 # author : ChatGPT JK789
-# ver    : 2.6.32
+# ver    : 2.6.33
 # --------------------------------------------------
 
 # 与 mihomo.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.32"
+readonly SCRIPT_VERSION="2.6.33"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -575,13 +575,21 @@ pkg_name_for() { # $1=命令
             ;;
         pgrep)
             case "$pkg_mgr" in
-                dnf|pacman) printf 'procps-ng' ;;
-                *)          printf 'procps' ;;
+                dnf|pacman|apk) printf 'procps-ng' ;;
+                *)              printf 'procps' ;;
             esac
             ;;
         nft) printf 'nftables' ;;
         *) printf '%s' "$1" ;;
     esac
+}
+
+# BusyBox wget 选项与 HTTPS 支持不全，不能当完整下载器
+wget_is_busybox() {
+    local p=""
+    p=$(command -v wget 2>/dev/null || true)
+    [[ -n "$p" ]] || return 1
+    [[ "$(readlink -f "$p" 2>/dev/null || printf '%s' "$p")" == *busybox* ]]
 }
 
 # 装 nftables：只用 nft 命令，不让 nftables.service 被顺带启用启动（默认配置会 flush 现有规则）
@@ -616,40 +624,43 @@ install_nftables() {
     return "$rc"
 }
 
-# 只装缺失依赖；必需工具装不上中止，flock/pgrep/nft 只警告；Arch 不部分升级
+# 只装缺失依赖；必需与可选分批，可选批失败不拖垮必需批；Arch 不部分升级
 install_dependencies() {
-    local -a want_pkgs=() batch_pkgs=() miss=() required_missing=()
+    local -a want_pkgs=() required_pkgs=() optional_pkgs=() miss=() required_missing=()
     local t tz_pkg="" nft_missing=false
 
-    for t in unzip gzip jq flock pgrep; do
-        command_exists "$t" || want_pkgs+=("$(pkg_name_for "$t")")
+    for t in unzip gzip jq; do
+        command_exists "$t" || required_pkgs+=("$(pkg_name_for "$t")")
+    done
+    for t in flock pgrep; do
+        command_exists "$t" || optional_pkgs+=("$(pkg_name_for "$t")")
     done
     # Alpine 的 unzip 是 BusyBox 版，不支持 -Z 清单检查，装真 unzip
     if [[ "$pkg_mgr" == "apk" ]] && grep -qi busybox <<<"$(unzip -v 2>&1 || true)"; then
-        [[ " ${want_pkgs[*]} " == *" unzip "* ]] || want_pkgs+=("unzip")
+        [[ " ${required_pkgs[*]} " == *" unzip "* ]] || required_pkgs+=("unzip")
     fi
-    # 无下载器时自动装 curl，不让用户手工补
-    if ! command_exists curl && ! command_exists wget; then
-        want_pkgs+=("curl")
+    # 无下载器或只有 BusyBox wget 时自动装 curl，不让用户手工补
+    if ! command_exists curl && { ! command_exists wget || wget_is_busybox; }; then
+        required_pkgs+=("curl")
         required_missing+=("curl")
     fi
     for t in unzip gzip jq; do
         command_exists "$t" || required_missing+=("$t")
     done
     # 证书包不是命令：以证书文件是否存在为准
-    [[ -f /etc/ssl/certs/ca-certificates.crt ]] || want_pkgs+=("ca-certificates")
-    # 时区数据：openSUSE 包名为 timezone，缺失仅影响日志时间显示
+    [[ -f /etc/ssl/certs/ca-certificates.crt ]] || required_pkgs+=("ca-certificates")
+    # 时区数据：openSUSE 包名为 timezone，缺失仅影响日志时间显示，归可选批
     if [[ ! -d /usr/share/zoneinfo ]]; then
         [[ "$pkg_mgr" == "zypper" ]] && tz_pkg="timezone" || tz_pkg="tzdata"
-        want_pkgs+=("$tz_pkg")
+        optional_pkgs+=("$tz_pkg")
     fi
     # ip 命令以功能探测为准：Alpine 自带的 busybox ip 不支持 -o 输出
     if ! ip -o -4 addr show scope global >/dev/null 2>&1; then
-        want_pkgs+=("$(pkg_iproute_name)")
+        required_pkgs+=("$(pkg_iproute_name)")
     fi
     # nftables 单独装：源里缺这个包时不拖死整批必需依赖，装不上只警告
     command_exists nft || nft_missing=true
-    batch_pkgs=("${want_pkgs[@]}")
+    want_pkgs=("${required_pkgs[@]}" "${optional_pkgs[@]}")
     [[ "$nft_missing" == true ]] && want_pkgs+=("nftables")
 
     if (( ${#want_pkgs[@]} == 0 )); then
@@ -673,8 +684,11 @@ install_dependencies() {
             apt-get update -qq >/dev/null 2>&1 || log_warn "软件包列表更新失败，依赖可能装不上"
         fi
         log_info "正在安装缺失依赖：${want_pkgs[*]}"
-        if (( ${#batch_pkgs[@]} )); then
-            pkg_install "${batch_pkgs[@]}" || log_warn "部分依赖安装失败，下面逐项校验"
+        if (( ${#required_pkgs[@]} )); then
+            pkg_install "${required_pkgs[@]}" || log_warn "部分必需依赖安装失败，下面逐项校验"
+        fi
+        if (( ${#optional_pkgs[@]} )); then
+            pkg_install "${optional_pkgs[@]}" || log_warn "可选依赖安装失败，已跳过：${optional_pkgs[*]}"
         fi
         if [[ "$nft_missing" == true ]]; then
             install_nftables || log_warn "nftables 安装失败，tun.auto-redirect 可能无法启动"
@@ -1191,51 +1205,69 @@ sysctl_get() {
 
 # 开转发并持久化，accept_ra=2 保 SLAAC
 check_ip_forward() {
-    local pair key val pat persist_ok=true sysctl_dir failed=0
+    local pair key val pat persist_ok=true boot_ok=true sysctl_dir
+    local failed_v4=0 failed_v6=0
 
-    # 持久化目录不可写降级仅本次生效
     sysctl_dir=$(dirname "$SYSCTL_FILE")
+    if [[ ! -d "$sysctl_dir" ]]; then
+        mkdir -p "$sysctl_dir" 2>/dev/null || true
+    fi
     if [[ ! -d "$sysctl_dir" || ! -w "$sysctl_dir" ]]; then
         persist_ok=false
-        log_warn "无法写入 ${sysctl_dir}，IP 转发配置仅在本次运行生效"
+        log_warn "无法写入 ${sysctl_dir}，IP 转发仅在本次运行生效，重启后失效"
     fi
 
-    # 运行时与持久化解耦
+    # 运行时与持久化解耦，IPv4/IPv6 分开记失败
     for pair in "net.ipv4.ip_forward=1" "net.ipv6.conf.all.forwarding=1" \
         "net.ipv6.conf.all.accept_ra=2" "net.ipv6.conf.default.accept_ra=2"; do
         key="${pair%%=*}"
         val="${pair##*=}"
         if [[ "$(sysctl_get "$key")" != "$val" ]] && ! sysctl -w "${key}=${val}" >/dev/null 2>&1; then
             log_warn "设置 ${key} 失败（内核不支持，或当前环境不允许修改，如非特权容器），已跳过"
-            failed=1
+            [[ "$key" == *ipv4* ]] && failed_v4=1 || failed_v6=1
             continue
         fi
         # 用 POSIX 字符类，避免 BusyBox grep 不识别 \s
         pat="^[[:space:]]*${key//./\\.}[[:space:]]*=[[:space:]]*${val}[[:space:]]*$"
         if [[ "$persist_ok" == true ]] && \
            ! grep -Eq "$pat" "$SYSCTL_FILE" 2>/dev/null; then
-            # 持久化失败只影响重启后的行为，本次运行已在上面生效，因此降级告警而不中断。
             if ! printf '%s=%s\n' "$key" "$val" >>"$SYSCTL_FILE" 2>/dev/null; then
-                log_warn "写入 ${SYSCTL_FILE} 失败，${key} 仅在本次运行生效"
+                log_warn "写入 ${SYSCTL_FILE} 失败，${key} 仅在本次运行生效，重启后失效"
                 persist_ok=false
             fi
         fi
     done
 
-    if [[ "$persist_ok" == true ]]; then
-        if ! sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
-            log_warn "重新加载 ${SYSCTL_FILE} 失败，请开机后手动确认转发配置"
-        fi
+    if [[ "$persist_ok" == true ]] && ! sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
+        log_warn "重新加载 ${SYSCTL_FILE} 失败，请开机后手动确认转发配置"
+        persist_ok=false
     fi
 
     # OpenRC 的 sysctl 不在 boot 时开机不加载 sysctl.d，转发重启即失效
-    if [[ "$init_sys" == "openrc" && -e /etc/init.d/sysctl ]]; then
-        if ! rc-update add sysctl boot >/dev/null 2>&1 9>&-; then
+    if [[ "$init_sys" == "openrc" ]]; then
+        if [[ ! -e /etc/init.d/sysctl ]]; then
+            boot_ok=false
+            log_warn "未找到 /etc/init.d/sysctl，无法保证重启后加载 IP 转发配置"
+        elif ! rc-update add sysctl boot >/dev/null 2>&1 9>&-; then
+            boot_ok=false
             log_warn "sysctl 服务加入 boot 运行级别失败，重启后 IP 转发可能失效"
         fi
     fi
 
-    (( failed == 0 )) && log_success "IP 转发已开启（IPv4 / IPv6）"
+    if (( ! failed_v4 && ! failed_v6 )); then
+        log_success "IP 转发已开启（IPv4 / IPv6）"
+    elif (( ! failed_v4 )); then
+        log_success "IPv4 转发已开启"
+        log_warn "IPv6 转发设置失败，IPv6 流量可能无法经本机转发"
+    else
+        log_warn "IPv4 转发设置失败，其他设备经本机网关的国内直连将不通"
+        (( failed_v6 )) || log_success "IPv6 转发已开启"
+    fi
+    if [[ "$persist_ok" == true && "$boot_ok" == true ]]; then
+        log_success "IP 转发持久化已确认，重启后仍生效"
+    elif (( ! failed_v4 )); then
+        log_warn "IP 转发运行时已开启，但持久化未确认，重启后可能失效"
+    fi
 
     if [[ ! -e /dev/net/tun ]]; then
         log_warn "未检测到 /dev/net/tun，TUN 模式可能不可用"
@@ -1244,6 +1276,12 @@ check_ip_forward() {
     # nft 缺失已在依赖阶段警告；这里只报装了但读不了规则（容器权限/宿主内核）
     if command_exists nft && ! nft list ruleset >/dev/null 2>&1; then
         log_warn "nftables 已安装但读取规则失败（容器权限或宿主内核不支持），tun.auto-redirect 可能无法启动"
+    fi
+    # nftables 服务在运行级别时重启会 flush 规则，清掉 auto-redirect 的表；只警告不擅自禁用
+    if [[ "$init_sys" == "openrc" ]] \
+        && { [[ -e /etc/runlevels/boot/nftables || -L /etc/runlevels/boot/nftables ]] \
+            || [[ -e /etc/runlevels/default/nftables || -L /etc/runlevels/default/nftables ]]; }; then
+        log_warn "nftables 服务已在 boot/default 运行级别，重启时其默认规则可能 flush 掉 mihomo 的 auto-redirect 规则，与网关冲突；如非刻意请手动 rc-update del -a nftables"
     fi
 }
 
@@ -1280,7 +1318,7 @@ service_enable_toggle() { # $1=enable|disable
             if [[ "$1" == "enable" ]]; then
                 rc-update add mihomo default >/dev/null 2>&1 9>&-
             else
-                rc-update del mihomo >/dev/null 2>&1 9>&-
+                rc-update del -a mihomo >/dev/null 2>&1 9>&-
             fi
             ;;
         *)
@@ -1329,6 +1367,16 @@ service_is_active() {
     esac
 }
 
+# supervisor 还在（respawn 间隔子进程不在）也算服务未停
+service_supervisor_running() {
+    local pid="" exe=""
+    [[ "$init_sys" == "openrc" ]] || return 1
+    [[ -f /run/mihomo.pid ]] && pid=$(cat /run/mihomo.pid 2>/dev/null || true)
+    [[ "$pid" =~ ^[0-9]+$ && -d "/proc/${pid}" ]] || return 1
+    exe=$(readlink "/proc/${pid}/exe" 2>/dev/null || true)
+    [[ "${exe##*/}" == "supervise-daemon" || "${exe##*/}" == "supervise-daemon (deleted)" ]]
+}
+
 # 原本在跑或正在启动（crash-loop 的 activating 也算，防自动拉起新内核）
 service_was_running() {
     local state=""
@@ -1341,7 +1389,7 @@ service_was_running() {
             esac
             ;;
         openrc)
-            service_is_active
+            service_is_active || service_supervisor_running
             ;;
         *)
             return 1
@@ -1389,20 +1437,21 @@ mihomo_process_running() {
 # 停服并确认进程真的退出，换内核/回滚前用
 stop_service_confirmed() {
     local i
+    # stop 失败也继续等确认：supervisor/进程还在就返回失败，调用方不得换文件
     service_do stop >/dev/null 2>&1 || true
     for ((i = 0; i < 25; i++)); do
-        if ! service_is_active && ! mihomo_process_running; then
+        if ! service_is_active && ! service_supervisor_running && ! mihomo_process_running; then
             return 0
         fi
         sleep 0.2 2>/dev/null || sleep 1
     done
-    ! service_is_active && ! mihomo_process_running
+    ! service_is_active && ! service_supervisor_running && ! mihomo_process_running
 }
 
 # 按 init 系统给出统一的日志查看命令，供启动失败提示复用。
 log_view_cmd() {
     case "$init_sys" in
-        openrc) printf '%s' 'logread | grep -i mihomo' ;;
+        openrc) printf '%s' 'grep -i mihomo /var/log/messages | tail -n 50' ;;
         *)      printf '%s' 'journalctl -u mihomo -n 50' ;;
     esac
 }
@@ -1823,6 +1872,19 @@ download_mihomo_binary() {
     log_success "内核已安装"
 }
 
+# OpenRC 靠 syslog 存内核日志：确保入 boot 并启动，失败只警告
+ensure_openrc_syslog() {
+    [[ "$init_sys" == "openrc" ]] || return 0
+    if [[ ! -e /etc/init.d/syslog ]]; then
+        log_warn "未找到 /etc/init.d/syslog，OpenRC 下内核日志可能无处保存"
+        return 0
+    fi
+    rc-update add syslog boot >/dev/null 2>&1 9>&- \
+        || log_warn "syslog 加入 boot 运行级别失败，重启后内核日志可能丢失"
+    rc-service syslog start >/dev/null 2>&1 9>&- \
+        || log_warn "syslog 启动失败，内核日志可能无处保存"
+}
+
 # 下载并安装 systemd / OpenRC 服务文件。
 install_service() {
     local dest url
@@ -1889,6 +1951,7 @@ install_service() {
         log_success "系统服务已安装：${dest}"
         log_warn "启用开机自启失败"
     fi
+    ensure_openrc_syslog
 }
 
 # 装管理面板，解压前查条目防穿越/链接，失败不影响内核
@@ -2260,10 +2323,15 @@ apply_config() { # $1=备份路径 $2=preserve 时服务原本停止就不拉起
 
     if ! service_do restart; then
         log_error "服务重启失败"
+        log_error "排查：$(log_view_cmd)"
         if [[ -n "$bak" && -f "$bak" ]]; then
             rollback_config "$bak" || true
             # 回滚后的重启属于失败补救：此处失败不再覆盖上面的原始错误，只由调用方返回失败。
-            service_do restart >/dev/null 2>&1 || true
+            if service_do restart >/dev/null 2>&1; then
+                wait_active 10 || log_error "回滚后服务未恢复运行，请查看日志：$(log_view_cmd)"
+            else
+                log_error "回滚后服务重启失败，请查看日志：$(log_view_cmd)"
+            fi
         fi
         return 1
     fi
@@ -2273,7 +2341,11 @@ apply_config() { # $1=备份路径 $2=preserve 时服务原本停止就不拉起
         if [[ -n "$bak" && -f "$bak" ]]; then
             rollback_config "$bak" || true
             # 回滚后的重启属于失败补救：此处失败不再覆盖上面的原始错误，只由调用方返回失败。
-            service_do restart >/dev/null 2>&1 || true
+            if service_do restart >/dev/null 2>&1; then
+                wait_active 10 || log_error "回滚后服务未恢复运行，请查看日志：$(log_view_cmd)"
+            else
+                log_error "回滚后服务重启失败，请查看日志：$(log_view_cmd)"
+            fi
         fi
         return 1
     fi

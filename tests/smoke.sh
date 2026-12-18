@@ -440,7 +440,7 @@ fi
 if [[ -n "$lv_mihomo" ]]; then
     openrc_cmd="$(init_sys=openrc bash -c "${lv_mihomo}"$'\n''log_view_cmd' 2>&1)" || true
     systemd_cmd="$(init_sys=systemd bash -c "${lv_mihomo}"$'\n''log_view_cmd' 2>&1)" || true
-    if [[ "$openrc_cmd" == 'logread | grep -i mihomo' && "$systemd_cmd" == 'journalctl -u mihomo -n 50' ]]; then
+    if [[ "$openrc_cmd" == 'grep -i mihomo /var/log/messages | tail -n 50' && "$systemd_cmd" == 'journalctl -u mihomo -n 50' ]]; then
         ok 'log_view_cmd 按 init 系统返回对应命令'
     else
         bad "log_view_cmd 返回值异常（openrc=${openrc_cmd}，systemd=${systemd_cmd}）"
@@ -1449,7 +1449,7 @@ else
     bad 'parse_args 合法通道异常'
 fi
 out17="$(bash -c 'source "$1"; pkg_mgr=apk; printf "%s %s %s" "$(pkg_name_for flock)" "$(pkg_name_for pgrep)" "$(pkg_name_for nft)"; pkg_mgr=dnf; printf " %s" "$(pkg_name_for pgrep)"' _ "$harness17i" 2>/dev/null)" || out17=""
-if [[ "$out17" == "util-linux-misc procps nftables procps-ng" ]] \
+if [[ "$out17" == "util-linux-misc procps-ng nftables procps-ng" ]] \
     && grep -q 'pkg_install nftables' "${ROOT_DIR}/install.sh"; then
     ok 'pkg_name_for 包名映射且 nftables 在安装路径'
 else
@@ -1681,19 +1681,28 @@ for f17 in install.sh mihomo.sh; do
         printf '%s\n' 'init_sys=openrc'
         printf 'BIN_FILE=%q\n' "${tmp17}/mihomo-bin"
         fn_body "${ROOT_DIR}/${f17}" service_is_active | sed "s|/run/mihomo.pid|${tmp17}/mihomo.pid|g"
+        fn_body "${ROOT_DIR}/${f17}" service_supervisor_running | sed "s|/run/mihomo.pid|${tmp17}/mihomo.pid|g"
+        fn_body "${ROOT_DIR}/${f17}" service_was_running
     } >"${tmp17}/openrc-harness.sh"
-    bash -c 'source "$1"; service_is_active' _ "${tmp17}/openrc-harness.sh" 2>/dev/null || openrc_ok=0
+    bash -c 'source "$1"; service_is_active && service_supervisor_running && service_was_running' _ "${tmp17}/openrc-harness.sh" 2>/dev/null || openrc_ok=0
+    cp "${tmp17}/openrc-harness.sh" "${tmp17}/openrc-harness-${f17}"
 done
-# 子进程死了、supervisor 还在（崩溃拉起间隔）不算运行
+# 子进程死了、supervisor 还在（respawn 间隔）：不算运行，但算服务未停
 [[ -n "$child17" ]] && kill "$child17" 2>/dev/null || true
 sleep 0.3
-bash -c 'source "$1"; service_is_active' _ "${tmp17}/openrc-harness.sh" 2>/dev/null && openrc_ok=0
+for f17 in install.sh mihomo.sh; do
+    bash -c 'source "$1"; ! service_is_active && service_supervisor_running && service_was_running' _ "${tmp17}/openrc-harness-${f17}" 2>/dev/null || openrc_ok=0
+done
 kill "$sup17" 2>/dev/null || true
 wait "$sup17" 2>/dev/null || true
+sleep 0.2
+for f17 in install.sh mihomo.sh; do
+    bash -c 'source "$1"; ! service_supervisor_running && ! service_was_running' _ "${tmp17}/openrc-harness-${f17}" 2>/dev/null || openrc_ok=0
+done
 if (( openrc_ok )); then
-    ok 'OpenRC supervisor pidfile + mihomo 子进程判断'
+    ok 'OpenRC supervisor pidfile + 子进程/respawn 间隔判断'
 else
-    bad 'OpenRC 运行判断误判 supervisor pidfile'
+    bad 'OpenRC 运行判断误判 supervisor pidfile 或 respawn 间隔'
 fi
 
 # OpenRC 开机要加载 sysctl.d：check_ip_forward 必须把 sysctl 加入 boot
@@ -1714,6 +1723,55 @@ if grep -qx 'add sysctl boot' "${tmp17}/rc.log" 2>/dev/null; then
 else
     bad 'OpenRC check_ip_forward 未把 sysctl 加入 boot'
 fi
+
+# Alpine/OpenRC 深度检查批次守卫（2.6.33）
+alpine_bad=0
+for f17 in install.sh mihomo.sh; do
+    grep -q 'rc-update del -a mihomo' "${ROOT_DIR}/${f17}" || alpine_bad=1
+    grep -q 'service_supervisor_running' "${ROOT_DIR}/${f17}" || alpine_bad=1
+    grep -qF 'grep -i mihomo /var/log/messages | tail -n 50' "${ROOT_DIR}/${f17}" || alpine_bad=1
+    grep -q 'logread' "${ROOT_DIR}/${f17}" && alpine_bad=1
+done
+grep -qF '/etc/runlevels/*/mihomo' "${ROOT_DIR}/mihomo.sh" || alpine_bad=1
+grep -q 'rc-service mihomo zap' "${ROOT_DIR}/mihomo.sh" || alpine_bad=1
+grep -qi 'crashed' "${ROOT_DIR}/mihomo.sh" || alpine_bad=1
+grep -q 'rc-update add syslog boot' "${ROOT_DIR}/install.sh" || alpine_bad=1
+grep -q 'rc-service syslog start' "${ROOT_DIR}/install.sh" || alpine_bad=1
+grep -qE 'runlevels/(boot|default)/nftables|nftables.*运行级别' "${ROOT_DIR}/install.sh" || alpine_bad=1
+grep -q '^    after syslog sysctl nftables$' "${ROOT_DIR}/mihomo.openrc" || alpine_bad=1
+grep -q '^output_logger="/usr/bin/logger -t mihomo"$' "${ROOT_DIR}/mihomo.openrc" || alpine_bad=1
+grep -q '^error_logger="/usr/bin/logger -t mihomo"$' "${ROOT_DIR}/mihomo.openrc" || alpine_bad=1
+grep -q 'container: alpine:3.25' "${ROOT_DIR}/.github/workflows/ci.yml" || alpine_bad=1
+grep -q 'procps-ng' "${ROOT_DIR}/.github/workflows/ci.yml" || alpine_bad=1
+grep -q 'dns.listen' "${ROOT_DIR}/README.md" || alpine_bad=1
+grep -q 'route-exclude' "${ROOT_DIR}/README.md" || alpine_bad=1
+grep -q '/run/systemd/system' "${ROOT_DIR}/README.md" || alpine_bad=1
+grep -q 'rc-update add sshd default' "${ROOT_DIR}/README.md" || alpine_bad=1
+grep -q '/etc/timezone' "${ROOT_DIR}/README.md" && alpine_bad=1
+if (( alpine_bad == 0 )); then ok 'Alpine/OpenRC 深度检查批次守卫'; else bad 'Alpine/OpenRC 深度检查批次守卫缺失'; fi
+
+# 可选依赖批失败不毒化必需批；只有 BusyBox wget 时补装 curl
+mkdir -p "${tmp17}/bbbin"
+cp "$(command -v bash)" "${tmp17}/bbbin/busybox"
+ln -s busybox "${tmp17}/bbbin/wget"
+{
+    printf '%s\n' 'log_info() { :; }' 'log_warn() { :; }' 'log_error() { :; }' 'log_success() { :; }'
+    printf '%s\n' 'die() { printf "DIE:%s\n" "$*" >&2; exit 1; }' 'pkg_mgr=apk' 'init_sys=openrc'
+    printf '%s\n' 'command_exists() { case "$1" in wget|gzip|nft) return 0 ;; *) return 1 ;; esac; }'
+    printf '%s\n' 'ip() { return 0; }'
+    printf 'pkg_install() { printf "%%s\n" "$*" >>%q; case " $* " in *" util-linux-misc "*|*" procps-ng "*) return 1 ;; *) return 0 ;; esac; }\n' "${tmp17}/pkg.log"
+    fn_body "${ROOT_DIR}/install.sh" pkg_name_for
+    fn_body "${ROOT_DIR}/install.sh" pkg_iproute_name
+    fn_body "${ROOT_DIR}/install.sh" wget_is_busybox
+    fn_body "${ROOT_DIR}/install.sh" install_nftables
+    fn_body "${ROOT_DIR}/install.sh" install_dependencies
+} >"${tmp17}/deps-harness.sh"
+# 装完必需批后 curl/unzip/jq 应视为已装：用标记文件模拟
+deps_ok=1
+DEPS_MARKER="${tmp17}/deps-installed" DEPS_LOG="${tmp17}/pkg.log" PATH="${tmp17}/bbbin:$PATH" bash -c 'source "$1"; command_exists() { case "$1" in wget|gzip|nft) return 0 ;; curl|unzip|jq) [[ -f "$DEPS_MARKER" ]] ;; *) return 1 ;; esac; }; pkg_install() { printf "%s\n" "$*" >>"$DEPS_LOG"; case " $* " in *" curl "*) : >"$DEPS_MARKER" ;; esac; case " $* " in *" util-linux-misc "*|*" procps-ng "*) return 1 ;; *) return 0 ;; esac; }; install_dependencies' _ "${tmp17}/deps-harness.sh" >"${tmp17}/deps.out" 2>&1 || deps_ok=0
+grep -q 'curl' "${tmp17}/pkg.log" 2>/dev/null || deps_ok=0
+grep -q 'unzip' "${tmp17}/pkg.log" 2>/dev/null || deps_ok=0
+if (( deps_ok )); then ok '可选依赖分批且 BusyBox wget 补装 curl'; else bad "依赖分批或 BusyBox wget 补装 curl 异常（$(cat "${tmp17}/deps.out" 2>/dev/null | tail -3 | tr '\n' ' ') pkg=$(cat "${tmp17}/pkg.log" 2>/dev/null | tr '\n' ';')"; fi
 
 rm -rf -- "$tmp17"
 

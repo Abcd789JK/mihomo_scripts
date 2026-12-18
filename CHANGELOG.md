@@ -1,5 +1,17 @@
 # 更新日志
 
+## [2.6.33] - 2026-12-18
+
+### 修复
+
+- OpenRC supervisor 活着、mihomo 子进程不在（respawn 间隔）不再误判已停止：菜单停止会真正停掉 supervisor，菜单启动等 respawn 拉起；内核更新、改配置、卸载都把这个状态算服务未停，停服确认等 supervisor 与子进程都消失才换/删文件，配置变更不再跳过运行确认与回滚。
+- OpenRC 日志提示改 `grep -i mihomo /var/log/messages | tail -n 50`（Alpine 默认 syslog 无环形缓冲区，`logread` 必然报错）；安装时确保 syslog 入 boot 并启动。配置回滚重启后做运行确认，重启失败分支补日志提示。
+- 自启禁用与卸载用 `rc-update del -a` 删全部 runlevel，自启判断查全部 runlevel；卸载清理服务文件 `.bak`、`/run/mihomo.pid` 与 runlevel 链接，取消自启失败计入失败数，残留检测补 sysctl 文件与自启链接。
+- OpenRC 崩溃限次后状态区显示「异常」（crashed），菜单启动/重启前先 `zap` 清状态；`mihomo.openrc` depend 改 `after syslog sysctl nftables`，logger 改绝对路径。安装时 nftables 服务已在 boot/default 运行级别会警告重启 flush 规则与网关冲突，不擅自禁用。
+- IP 转发：sysctl.d 目录不存在先建，运行时与持久化分开报告，IPv4/IPv6 分开报，sysctl 服务脚本缺失明确警告重启可能不加载。
+- 依赖：apk 下 pgrep 包名改 `procps-ng`；可选包（flock/pgrep/tzdata）与必需包分批安装，可选批失败不拖垮必需批；只有 BusyBox wget 时自动装 curl。
+- README 修正 init 判定、安装顺序、logger 说法、默认配置非网关配置（`dns.listen` 与 route-exclude 成对）、Alpine 时区与 sshd 自启写法；CI 增加 Alpine 3.25 容器 smoke。
+
 ## [2.6.32] - 2026-12-18
 
 ### 修复

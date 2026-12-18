@@ -61,7 +61,7 @@ PVE / LXC 容器要先给容器直通 TUN，步骤和截图见 [pve-tun.md](./pv
 |---|---|
 | root 权限 | 要写 `/usr/bin`、系统服务和 `sysctl` |
 | Bash 4.4+ | 脚本用了 `pipefail`、`[[ ]]` 和进程替换，`dash` / `sh` 跑不了，旧 bash 也会直接报错。Alpine 默认只有 busybox sh |
-| `curl` 或 `wget` | 有一个就行；都没有时安装器自动装 `curl` |
+| `curl` 或 `wget` | 有一个就行；都没有、或只有 BusyBox 版 `wget` 时安装器自动装 `curl` |
 
 Alpine 先补 Bash 和下载器：
 
@@ -71,7 +71,7 @@ apk add --no-cache bash curl
 
 其余依赖安装器自己装：`unzip`、`gzip`、`jq`、`nftables`、`ca-certificates`，按需补 `tzdata`（openSUSE 叫 `timezone`）和 `iproute2`（自带 `ip` 不支持 `-o` 时才装）。Arch 例外：不自动装，缺必需工具时中止并提示手动 `pacman -Syu`，只缺可选依赖则警告后继续。包管理器没识别出来会跳过这步并提示，自己确认这几样都在。
 
-OpenRC 系统（Alpine）靠 syslog 存内核日志，syslog 服务得在运行：`rc-service syslog status` 确认，没启用就 `rc-update add syslog boot && rc-service syslog start`。`logread` 报找不到缓冲区时，日志在 `/var/log/messages` 文件里，或把 `/etc/conf.d/syslog` 的 `SYSLOGD_OPTS` 改为 `"-t -C128"` 后重启 syslog。systemd 由 journald 管，不用准备。
+OpenRC 系统（Alpine）靠 syslog 存内核日志，安装器会把 syslog 加入 boot 运行级别并启动。日志在 `/var/log/messages` 文件里，`grep -i mihomo /var/log/messages | tail -n 50` 查看；Alpine 默认 syslog 没开环形缓冲区，`logread` 会报找不到缓冲区，除非把 `/etc/conf.d/syslog` 的 `SYSLOGD_OPTS` 改为 `"-t -C128"` 后重启 syslog。systemd 由 journald 管，不用准备。
 
 ### TUN
 
@@ -115,7 +115,7 @@ bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/Abcd789
 
 参数只有三个：`-h` / `--help`、`-v` / `--version`、`--channel stable|alpha`（也支持 `--channel=alpha`）。其余参数一律报错退出（退出码 `2`），不接受位置参数。`--channel` 只决定内核版本。
 
-安装顺序固定：检测环境 → 检测网络 → 装依赖 → 检查 IP 转发 → 检测架构 → 下载内核 → 装服务 → 装面板 → 装管理脚本 → 写配置。关键步骤失败就报错停下；面板下载失败只告警，不影响内核。
+安装顺序固定：检测环境 → 检测架构 → 装依赖 → 检测网络 → 检查 IP 转发 → 下载内核 → 装服务 → 装面板 → 装管理脚本 → 写配置。关键步骤失败就报错停下；面板下载失败只告警，不影响内核。
 
 交互安装问三件事。管道或非交互安装取默认值，订阅那项默认 `n`：
 
@@ -181,31 +181,33 @@ bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/Abcd789
 
 - 内核版本取自 `/root/mihomo/version.txt`，通道据此判定：正式版绿色、测试版黄色、未安装或未知灰色。
 - 脚本日期取自 `/usr/bin/mihomo` 文件头的 `# date`（不显示秒），跟内核版本和当前时间都无关。
-- 运行状态只有 systemd 明确报 `failed` 才显示红色「异常」，正常停止是灰色「已停止」。
+- 运行状态只有 systemd 明确报 `failed`、OpenRC 报 `crashed`（崩溃限次放弃）才显示红色「异常」，正常停止是灰色「已停止」。
 - 面板地址亮青色，未安装灰色；面板密钥只显示已设置 / 未设置，不显示值。IPv4 取不到显示灰色「无」，IPv6 没有就不显示这一行。
 
 面板在浏览器打开 `http://<本机 IP>:9090/ui`，用安装时打印的密钥登录。里面能切代理组、看连接和规则命中、刷订阅、测速。
 
 ### 服务与日志
 
-脚本自适应 init：有 `systemctl` 走 systemd，有 `rc-service` + `rc-update` 走 OpenRC，都没有判定不支持。菜单 4–9 两种 init 都能用，底层命令不同：
+脚本自适应 init：只认正在运行的 systemd（`/run/systemd/system` 存在，容器里装了 systemd 包不算），否则有 `rc-service` + `rc-update` 走 OpenRC，都没有判定不支持。菜单 4–9 两种 init 都能用，底层命令不同：
 
 | 操作 | systemd | OpenRC（Alpine） |
 |---|---|---|
 | 启动 / 停止 / 重启 | `systemctl start\|stop\|restart mihomo` | `rc-service mihomo start\|stop\|restart` |
-| 开机自启 | `systemctl enable\|disable mihomo` | `rc-update add mihomo default` / `rc-update del mihomo` |
+| 开机自启 | `systemctl enable\|disable mihomo` | `rc-update add mihomo default` / `rc-update del -a mihomo` |
 | 查看状态 | `systemctl status mihomo` | `rc-service mihomo status` |
 
-日志来源不一样：systemd 由 journald 收集；OpenRC 靠 `mihomo.openrc` 的 `output_logger` / `error_logger` 转发到 syslog 按 `mihomo` 标签过滤，`supervise-daemon` 本身不捕获子进程输出，不转发就一条日志都没有。
+日志来源不一样：systemd 由 journald 收集；OpenRC 靠 `mihomo.openrc` 的 `output_logger` / `error_logger` 把子进程 stdout / stderr 转发到 syslog 按 `mihomo` 标签过滤，`supervise-daemon` 支持这种 logger 转发，不配就直接丢弃、一条日志都没有。
 
 ```bash
 journalctl -u mihomo -o cat -f            # systemd 实时跟踪
 journalctl -u mihomo -n 50                # systemd 最近 50 行，排查启动失败
-logread -f | grep -i mihomo               # OpenRC 实时跟踪
-logread | grep -i mihomo | tail -n 50     # OpenRC 最近 50 行
+tail -f /var/log/messages | grep -i mihomo          # OpenRC 实时跟踪
+grep -i mihomo /var/log/messages | tail -n 50       # OpenRC 最近 50 行
 ```
 
-OpenRC 的前提是 syslog 在运行，Alpine 默认的 busybox syslogd 就够，`rc-service syslog status` 确认。精简镜像可能没启用：`rc-update add syslog boot && rc-service syslog start`。syslog 没跑，`logread` 读不到东西。
+OpenRC 的前提是 syslog 在运行，安装器已自动加入 boot 并启动，`rc-service syslog status` 可确认。syslog 没跑，日志就无处保存。
+
+OpenRC 下 mihomo 崩溃 5 秒后自动拉起，60 秒内崩满 5 次 supervisor 放弃、状态变 `crashed`，菜单状态区显示「异常」；这时菜单 4 启动会先 `zap` 清掉 crashed 状态再启动，手动处理是 `rc-service mihomo zap && rc-service mihomo start`。先看日志修好配置再启动，否则还会崩满 5 次。
 
 管理脚本自己不写日志文件，操作结果直接打在屏幕上。排障看的是内核日志。从旧版升上来的 OpenRC 环境，`/etc/init.d/mihomo` 还是旧文件没有转发配置，重跑安装命令或菜单 1 覆盖安装后才有日志。
 
@@ -222,7 +224,10 @@ OpenRC 的前提是 syslog 在运行，Alpine 默认的 busybox syslogd 就够�
 | `tun.enable` | `true` | TUN 透明代理，`stack: mixed` |
 | `tun.auto-route` / `auto-redirect` | `true` | 自动接管路由 / 自动写 nftables 重定向规则 |
 | `dns.enhanced-mode` | `fake-ip` | fake-ip 模式，`ipv6: false` |
+| `dns.listen` | 未设置 | 默认只听本机 `127.0.0.1:1053`，不对局域网提供 DNS |
 | `rule-providers` | mrs | 规则集取自 meta-rules-dat。经「默认」组下载，国内直连 GitHub 失败时可借节点获取 |
+
+默认配置不是网关配置：没有 `dns.listen`、没有 `route-exclude-address` / `route-exclude-address-set`。拿它当局域网网关（其他设备网关和 DNS 都指向本机）时，要自己加 `dns.listen: 0.0.0.0:53`，并与 `tun.route-exclude-address` 排除局域网网段成对设置，只加一边会导致其他设备 DNS 超时或流量绕错路；国内流量想绕过 TUN 走内核转发，再加 `route-exclude-address-set` 并确认 IP 转发已开启。
 
 只启用 TUN，不提供 TProxy 切换。真需要 TProxy 自己写 nftables 规则改配置，不在本项目支持范围内。
 
@@ -383,7 +388,7 @@ apk add --no-cache openssh && \
 mkdir -p /etc/ssh && ssh-keygen -A && \
 sed -i 's/^#\?PermitRootLogin .*/PermitRootLogin yes/' /etc/ssh/sshd_config && \
 sed -i 's/^#\?PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config && \
-rc-update add sshd && \
+rc-update add sshd default && \
 rc-service sshd restart
 ```
 
@@ -452,13 +457,12 @@ Alpine 没有 `timedatectl`，用软链接：
 
 ```bash
 apk add --no-cache tzdata && \
-  ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
-  echo "Asia/Shanghai" > /etc/timezone
+  ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
 ```
 
 **Alpine 上没有 `systemctl`**
 
-Alpine 用 OpenRC：`rc-service mihomo start|stop|restart`，自启 `rc-update add mihomo default`，日志 `logread | grep -i mihomo`（syslog 得在运行）。
+Alpine 用 OpenRC：`rc-service mihomo start|stop|restart`，自启 `rc-update add mihomo default`，日志 `grep -i mihomo /var/log/messages | tail -n 50`（syslog 得在运行，安装器已自动启用）。
 
 ## 安全说明
 

@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : mihomo.sh
 # desc   : mihomo 内核与订阅配置的交互式管理脚本
-# date   : 2026-12-18 21:51:47
+# date   : 2026-12-18 22:19:01
 # author : ChatGPT JK789
-# ver    : 2.6.32
+# ver    : 2.6.33
 # --------------------------------------------------
 
 # 与 install.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.32"
+readonly SCRIPT_VERSION="2.6.33"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -477,7 +477,7 @@ service_enable_toggle() { # $1=enable|disable
             if [[ "$1" == "enable" ]]; then
                 rc-update add mihomo default >/dev/null 2>&1 9>&-
             else
-                rc-update del mihomo >/dev/null 2>&1 9>&-
+                rc-update del -a mihomo >/dev/null 2>&1 9>&-
             fi
             ;;
         *)
@@ -526,6 +526,16 @@ service_is_active() {
     esac
 }
 
+# supervisor 还在（respawn 间隔子进程不在）也算服务未停
+service_supervisor_running() {
+    local pid="" exe=""
+    [[ "$init_sys" == "openrc" ]] || return 1
+    [[ -f /run/mihomo.pid ]] && pid=$(cat /run/mihomo.pid 2>/dev/null || true)
+    [[ "$pid" =~ ^[0-9]+$ && -d "/proc/${pid}" ]] || return 1
+    exe=$(readlink "/proc/${pid}/exe" 2>/dev/null || true)
+    [[ "${exe##*/}" == "supervise-daemon" || "${exe##*/}" == "supervise-daemon (deleted)" ]]
+}
+
 # 原本在跑或正在启动（crash-loop 的 activating 也算，防自动拉起新内核）
 service_was_running() {
     local state=""
@@ -538,7 +548,7 @@ service_was_running() {
             esac
             ;;
         openrc)
-            service_is_active
+            service_is_active || service_supervisor_running
             ;;
         *)
             return 1
@@ -566,19 +576,29 @@ wait_active() { # $1=最多等待秒数，默认 10
 
 # 判断是否已启用开机自启。
 service_is_enabled() {
-    local out=""
     case "$init_sys" in
         systemd)
             systemctl is-enabled --quiet mihomo 2>/dev/null
             ;;
         openrc)
-            out=$(rc-status default 2>/dev/null || true)
-            grep -Eq '(^|[[:space:]])mihomo([[:space:]]|$)' <<<"$out"
+            local link
+            for link in /etc/runlevels/*/mihomo; do
+                [[ -e "$link" || -L "$link" ]] && return 0
+            done
+            return 1
             ;;
         *)
             return 1
             ;;
     esac
+}
+
+# OpenRC 崩溃限次放弃后状态为 crashed
+service_is_crashed() {
+    [[ "$init_sys" == "openrc" ]] || return 1
+    local out=""
+    out=$(rc-service mihomo status 2>/dev/null || true)
+    grep -qi 'crashed' <<<"$out"
 }
 
 # curl 优先，无则 wget；不自动装依赖
@@ -1337,7 +1357,7 @@ show_status() {
         software_version="${COLOR_GRAY}未安装${COLOR_RESET}"
     else
         install_status="${COLOR_GREEN}已安装${COLOR_RESET}"
-        # 正常停止用灰色"已停止"，只有 systemd 明确报 failed 才算运行异常。
+        # 正常停止用灰色"已停止"，systemd failed / OpenRC crashed 才算运行异常。
         case "$init_sys" in
             systemd)
                 local run_out
@@ -1353,6 +1373,8 @@ show_status() {
             openrc)
                 if service_is_active; then
                     run_status="${COLOR_GREEN}运行中${COLOR_RESET}"
+                elif service_is_crashed; then
+                    run_status="${COLOR_RED}异常${COLOR_RESET}"
                 else
                     run_status="${COLOR_GRAY}已停止${COLOR_RESET}"
                 fi
@@ -1463,9 +1485,25 @@ service_action() { # $1=start|stop|restart|enable|disable
         log_warn "已${text}，无需重复操作"
         return 0
     fi
-    if [[ "$action" == "stop" ]] && ! service_is_active; then
+    # supervisor 在 respawn 间隔：等它拉起，不再重复 start
+    if [[ "$action" == "start" ]] && service_supervisor_running; then
+        log_info "正在${text}，请等待..."
+        if wait_active 10; then
+            log_success "${text}成功"
+            return 0
+        fi
+        log_error "${text}失败，请查看日志：$(log_view_cmd)"
+        return 1
+    fi
+    if [[ "$action" == "stop" ]] && ! service_is_active && ! service_supervisor_running \
+        && ! service_is_crashed; then
         log_warn "已${text}，无需重复操作"
         return 0
+    fi
+    # crashed 状态先 zap 清掉，否则 start/restart 可能被 OpenRC 拒绝
+    if [[ "$action" == "start" || "$action" == "restart" ]] \
+        && ! service_supervisor_running && service_is_crashed; then
+        rc-service mihomo zap >/dev/null 2>&1 9>&- || true
     fi
 
     log_info "正在${text}，请等待..."
@@ -1475,7 +1513,7 @@ service_action() { # $1=start|stop|restart|enable|disable
         return 1
     fi
     if [[ "$action" == "stop" ]]; then
-        if service_is_active; then
+        if service_is_active || service_supervisor_running; then
             log_error "${text}失败：进程仍在运行"
             return 1
         fi
@@ -1493,20 +1531,21 @@ service_action() { # $1=start|stop|restart|enable|disable
 # 停服并确认进程真的退出，换内核/回滚前用
 stop_service_confirmed() {
     local i
+    # stop 失败也继续等确认：supervisor/进程还在就返回失败，调用方不得换文件
     service_do stop >/dev/null 2>&1 || true
     for ((i = 0; i < 25; i++)); do
-        if ! service_is_active && ! mihomo_process_running; then
+        if ! service_is_active && ! service_supervisor_running && ! mihomo_process_running; then
             return 0
         fi
         sleep 0.2 2>/dev/null || sleep 1
     done
-    ! service_is_active && ! mihomo_process_running
+    ! service_is_active && ! service_supervisor_running && ! mihomo_process_running
 }
 
 # 按 init 系统给出统一的日志查看命令，供启动失败提示复用。
 log_view_cmd() {
     case "$init_sys" in
-        openrc) printf '%s' 'logread | grep -i mihomo' ;;
+        openrc) printf '%s' 'grep -i mihomo /var/log/messages | tail -n 50' ;;
         *)      printf '%s' 'journalctl -u mihomo -n 50' ;;
     esac
 }
@@ -1918,10 +1957,15 @@ apply_config() { # $1=备份路径 $2=preserve 时服务原本停止就不拉起
 
     if ! service_do restart; then
         log_error "服务重启失败"
+        log_error "排查：$(log_view_cmd)"
         if [[ -n "$bak" && -f "$bak" ]]; then
             rollback_config "$bak" || true
             # 回滚后的重启属于失败补救：此处失败不再覆盖上面的原始错误，只由调用方返回失败。
-            service_do restart >/dev/null 2>&1 || true
+            if service_do restart >/dev/null 2>&1; then
+                wait_active 10 || log_error "回滚后服务未恢复运行，请查看日志：$(log_view_cmd)"
+            else
+                log_error "回滚后服务重启失败，请查看日志：$(log_view_cmd)"
+            fi
         fi
         return 1
     fi
@@ -1931,7 +1975,11 @@ apply_config() { # $1=备份路径 $2=preserve 时服务原本停止就不拉起
         if [[ -n "$bak" && -f "$bak" ]]; then
             rollback_config "$bak" || true
             # 回滚后的重启属于失败补救：此处失败不再覆盖上面的原始错误，只由调用方返回失败。
-            service_do restart >/dev/null 2>&1 || true
+            if service_do restart >/dev/null 2>&1; then
+                wait_active 10 || log_error "回滚后服务未恢复运行，请查看日志：$(log_view_cmd)"
+            else
+                log_error "回滚后服务重启失败，请查看日志：$(log_view_cmd)"
+            fi
         fi
         return 1
     fi
@@ -3013,9 +3061,14 @@ clean_legacy_sysctl() { # $1=旧文件路径
 # 卸载 mihomo 及其服务、面板与管理脚本。
 uninstall_mihomo() {
     # 卸载不依赖安装完整性：二进制丢失或安装中断后仍需能够清理残留
-    local old="${ROOT_DIR}.old"
+    local old="${ROOT_DIR}.old" link has_residual=0
+    for link in /etc/runlevels/*/mihomo; do
+        [[ -e "$link" || -L "$link" ]] && has_residual=1
+    done
     if [[ ! -d "$ROOT_DIR" && ! -d "$old" && ! -f "$SERVICE_SYSTEMD" \
-          && ! -f "$SERVICE_OPENRC" && ! -f "$SHELL_FILE" ]]; then
+          && ! -f "$SERVICE_OPENRC" && ! -f "$SHELL_FILE" && ! -f "$SYSCTL_FILE" \
+          && ! -f "${SERVICE_SYSTEMD}.bak" && ! -f "${SERVICE_OPENRC}.bak" ]] \
+        && (( ! has_residual )); then
         log_warn "未检测到任何 mihomo 残留，无需卸载"
         return 0
     fi
@@ -3063,24 +3116,33 @@ uninstall_mihomo() {
     else
         log_info "正在停止服务..."
         service_do stop >/dev/null 2>&1 || true
-        # 确认进程消失才删文件
+        # 确认 supervisor 与进程都消失才删文件，防 respawn 拉起已删二进制
         local waited=0
-        while (( waited < 5 )); do
+        while (( waited < 10 )); do
             proc_rc=0
             mihomo_process_running || proc_rc=$?
-            (( proc_rc == 1 )) && break
+            if (( proc_rc == 1 )) && ! service_supervisor_running; then
+                break
+            fi
             sleep 1
             waited=$((waited + 1))
         done
-        if (( proc_rc == 0 )); then
+        if (( proc_rc == 0 )) || service_supervisor_running; then
             log_error "mihomo 进程仍在运行，已中止卸载（文件未删除）"
-            log_info "请手动停止服务后重试：$(log_view_cmd)"
+            if [[ "$init_sys" == "openrc" ]]; then
+                log_info "请手动停止服务后重试：rc-service mihomo stop"
+            else
+                log_info "请手动停止服务后重试：systemctl stop mihomo"
+            fi
             return 1
         elif (( proc_rc == 2 )) && service_is_active; then
             log_error "服务仍处于运行状态，已中止卸载（文件未删除）"
             return 1
         fi
-        service_enable_toggle disable >/dev/null 2>&1 || true
+        if service_is_enabled && ! service_enable_toggle disable >/dev/null 2>&1; then
+            failures=$((failures + 1))
+            log_warn "取消开机自启失败，将直接清理自启链接"
+        fi
     fi
 
     # 尽力而为，不因单步失败中断
@@ -3090,8 +3152,13 @@ uninstall_mihomo() {
     rm -f -- "$LOGCLEAN_SERVICE" "$LOGCLEAN_TIMER" "$LOGCLEAN_PERIODIC" || true
     # 旧版本写过的脚本日志已废弃，卸载时一并清掉
     rm -f -- "$LEGACY_LOG_FILE" "$LEGACY_INSTALL_LOG" || true
-    rm -f -- "$SERVICE_SYSTEMD" || failures=$((failures + 1))
-    rm -f -- "$SERVICE_OPENRC" || failures=$((failures + 1))
+    rm -f -- "$SERVICE_SYSTEMD" "${SERVICE_SYSTEMD}.bak" || failures=$((failures + 1))
+    rm -f -- "$SERVICE_OPENRC" "${SERVICE_OPENRC}.bak" || failures=$((failures + 1))
+    rm -f -- /run/mihomo.pid || failures=$((failures + 1))
+    for link in /etc/runlevels/*/mihomo; do
+        [[ -e "$link" || -L "$link" ]] || continue
+        rm -f -- "$link" || failures=$((failures + 1))
+    done
     # 防误删：只删至少两层的绝对路径
     if [[ "$ROOT_DIR" == /*/* ]]; then
         rm -rf -- "$ROOT_DIR" || failures=$((failures + 1))
