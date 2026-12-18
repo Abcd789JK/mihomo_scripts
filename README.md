@@ -69,16 +69,16 @@ Alpine 先补 Bash 和下载器：
 apk add --no-cache bash curl
 ```
 
-其余依赖安装器自己装：`unzip`、`gzip`、`jq`、`ca-certificates`，按需补 `tzdata`（openSUSE 叫 `timezone`）和 `iproute2`（自带 `ip` 不支持 `-o` 时才装）。包管理器没识别出来会跳过这步并提示，自己确认这几样都在。
+其余依赖安装器自己装：`unzip`、`gzip`、`jq`、`nftables`、`ca-certificates`，按需补 `tzdata`（openSUSE 叫 `timezone`）和 `iproute2`（自带 `ip` 不支持 `-o` 时才装）。Arch 例外：不自动装，缺依赖时中止并提示手动 `pacman -Syu`。包管理器没识别出来会跳过这步并提示，自己确认这几样都在。
 
-OpenRC 系统（Alpine）靠 syslog 存内核日志，syslog 服务得在运行：`rc-service syslog status` 确认，没启用就 `rc-update add syslog boot && rc-service syslog start`。systemd 由 journald 管，不用准备。
+OpenRC 系统（Alpine）靠 syslog 存内核日志，syslog 服务得在运行：`rc-service syslog status` 确认，没启用就 `rc-update add syslog boot && rc-service syslog start`。`logread` 报找不到缓冲区时，日志在 `/var/log/messages` 文件里，或把 `/etc/conf.d/syslog` 的 `SYSLOGD_OPTS` 改为 `"-t -C128"` 后重启 syslog。systemd 由 journald 管，不用准备。
 
 ### TUN
 
-默认开 TUN 透明代理（`stack: mixed`），需要 `/dev/net/tun`；`tun.auto-redirect` 还依赖 nftables。安装器会检查，缺了给警告：
+默认开 TUN 透明代理（`stack: mixed`），需要 `/dev/net/tun`；`tun.auto-redirect` 还依赖 nftables，安装器会把缺失的 `nftables` 一并装上；装不上或内核不支持时给警告：
 
 - 没有 `/dev/net/tun`：透明代理失效，`7890` 端口代理还能用。
-- 没有 nftables：服务会因 `auto-redirect` 启动失败。装上 `nftables`，或把该项改 `false`。
+- nftables 装不上或 `nft list ruleset` 失败：服务会因 `auto-redirect` 启动失败。手动装上 `nftables`，或把该项改 `false`。
 
 IP 转发安装器写进 `/etc/sysctl.d/99-mihomo-forward.conf`（`net.ipv4.ip_forward`、`net.ipv6.conf.all.forwarding`，并设 `accept_ra=2`，免得靠 SLAAC 拿 IPv6 地址的机器重启后丢地址），不用手工开。
 
@@ -403,7 +403,7 @@ systemctl enable --now sshd
 
 **服务启动失败，日志提到 nftables 或 `auto-redirect`**
 
-装 `nftables`（`apt install -y nftables`），或把 `tun.auto-redirect` 改 `false` 后重启。TUN 靠 `auto-route` 还能工作，只是少了自动重定向。
+2.6.27 起安装器会自动装 `nftables`，老安装重跑安装命令即可补上；也可以手动装（`apt install -y nftables` / `apk add nftables`），或把 `tun.auto-redirect` 改 `false` 后重启。TUN 靠 `auto-route` 还能工作，只是少了自动重定向。
 
 **容器里没有 `/dev/net/tun`**
 

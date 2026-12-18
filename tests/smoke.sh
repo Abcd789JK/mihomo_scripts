@@ -1369,8 +1369,13 @@ elif bash -c 'source "$1"; parse_args --channel alpha; [[ "$channel" == alpha ]]
 else
     bad 'parse_args 合法通道异常'
 fi
-out17="$(bash -c 'source "$1"; pkg_mgr=apk; printf "%s %s" "$(pkg_name_for flock)" "$(pkg_name_for pgrep)"; pkg_mgr=dnf; printf " %s" "$(pkg_name_for pgrep)"' _ "$harness17i" 2>/dev/null)" || out17=""
-if [[ "$out17" == "util-linux-misc procps procps-ng" ]]; then ok 'pkg_name_for 包名映射'; else bad "pkg_name_for 异常（${out17}）"; fi
+out17="$(bash -c 'source "$1"; pkg_mgr=apk; printf "%s %s %s" "$(pkg_name_for flock)" "$(pkg_name_for pgrep)" "$(pkg_name_for nft)"; pkg_mgr=dnf; printf " %s" "$(pkg_name_for pgrep)"' _ "$harness17i" 2>/dev/null)" || out17=""
+if [[ "$out17" == "util-linux-misc procps nftables procps-ng" ]] \
+    && grep -q 'pkg_install nftables' "${ROOT_DIR}/install.sh"; then
+    ok 'pkg_name_for 包名映射且 nftables 在安装路径'
+else
+    bad "pkg_name_for/nftables 安装异常（${out17}）"
+fi
 if bash -c 'source "$1"; command_exists() { return 1; }; require_downloader' _ "$harness17i" >/dev/null 2>&1; then
     bad 'require_downloader 无下载器未中止'
 else

@@ -5,7 +5,7 @@
 # desc   : 一键安装 mihomo 内核、系统服务与管理面板并生成订阅配置
 # date   : 2026-12-18 10:05:40
 # author : ChatGPT JK789
-# ver    : 2.6.26
+# ver    : 2.6.27
 # --------------------------------------------------
 
 # 与 mihomo.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.26"
+readonly SCRIPT_VERSION="2.6.27"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -462,7 +462,7 @@ detect_distro() {
     if [[ -z "$pkg_mgr" ]]; then
         pkg_mgr="none"
         log_warn "未识别的发行版：${distro}，将跳过依赖自动安装"
-        log_warn "请自行确认已安装：curl 或 wget、unzip、gzip、jq、iproute2"
+        log_warn "请自行确认已安装：curl 或 wget、unzip、gzip、jq、nftables、iproute2"
     fi
 
     detect_init
@@ -557,14 +557,15 @@ pkg_name_for() { # $1=命令
                 *)          printf 'procps' ;;
             esac
             ;;
+        nft) printf 'nftables' ;;
         *) printf '%s' "$1" ;;
     esac
 }
 
-# 只装缺失依赖；必需工具装不上中止，flock/pgrep 只警告；Arch 不部分升级
+# 只装缺失依赖；必需工具装不上中止，flock/pgrep/nft 只警告；Arch 不部分升级
 install_dependencies() {
-    local -a want_pkgs=() miss=()
-    local t tz_pkg=""
+    local -a want_pkgs=() batch_pkgs=() miss=()
+    local t tz_pkg="" nft_missing=false
 
     for t in unzip gzip jq flock pgrep; do
         command_exists "$t" || want_pkgs+=("$(pkg_name_for "$t")")
@@ -580,6 +581,10 @@ install_dependencies() {
     if ! ip -o -4 addr show scope global >/dev/null 2>&1; then
         want_pkgs+=("$(pkg_iproute_name)")
     fi
+    # nftables 单独装：源里缺这个包时不拖死整批必需依赖，装不上只警告
+    command_exists nft || nft_missing=true
+    batch_pkgs=("${want_pkgs[@]}")
+    [[ "$nft_missing" == true ]] && want_pkgs+=("nftables")
 
     if (( ${#want_pkgs[@]} == 0 )); then
         log_success "运行依赖已就绪"
@@ -599,7 +604,12 @@ install_dependencies() {
             apt-get update -qq >/dev/null 2>&1 || log_warn "软件包列表更新失败，依赖可能装不上"
         fi
         log_info "正在安装缺失依赖：${want_pkgs[*]}"
-        pkg_install "${want_pkgs[@]}" || log_warn "部分依赖安装失败，下面逐项校验"
+        if (( ${#batch_pkgs[@]} )); then
+            pkg_install "${batch_pkgs[@]}" || log_warn "部分依赖安装失败，下面逐项校验"
+        fi
+        if [[ "$nft_missing" == true ]]; then
+            pkg_install nftables || log_warn "nftables 安装失败，tun.auto-redirect 可能无法启动"
+        fi
     fi
 
     for t in unzip gzip jq; do
@@ -610,6 +620,7 @@ install_dependencies() {
     fi
     command_exists flock || log_warn "未检测到 flock，运行锁将退化为目录锁（功能不受影响）"
     command_exists pgrep || log_warn "未检测到 pgrep，进程检查将使用 /proc 兜底"
+    command_exists nft || log_warn "未检测到 nftables；若启动失败，手动装上 nftables 或把配置里的 tun.auto-redirect 改为 false"
     log_success "运行依赖已就绪"
 }
 
@@ -1104,9 +1115,9 @@ check_ip_forward() {
         log_warn "未检测到 /dev/net/tun，TUN 模式可能不可用"
     fi
 
-    # 配置中的 tun.auto-redirect 依赖 nftables，缺失时启动会直接报错
-    if ! command_exists nft || ! nft list ruleset >/dev/null 2>&1; then
-        log_warn "未检测到 nftables；若启动失败，把配置里的 tun.auto-redirect 改为 false"
+    # nft 缺失已在依赖阶段警告；这里只报装了但读不了规则（容器权限/宿主内核）
+    if command_exists nft && ! nft list ruleset >/dev/null 2>&1; then
+        log_warn "nftables 已安装但读取规则失败（容器权限或宿主内核不支持），tun.auto-redirect 可能无法启动"
     fi
 }
 
