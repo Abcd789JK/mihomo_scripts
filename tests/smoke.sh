@@ -1656,6 +1656,46 @@ if env -u MH_LOCK_HELD -u MH_LOCK_DIR_HELD bash -c 'source "$1"; acquire_lock; [
 else
     bad '目录锁残留未清理'
 fi
+
+# OpenRC pidfile 存的是 supervisor 的 pid：其 mihomo 子进程在跑才算运行
+cp "$(command -v bash)" "${tmp17}/supervise-daemon"
+cp "$(command -v sleep)" "${tmp17}/mihomo-bin"
+chmod +x "${tmp17}/supervise-daemon" "${tmp17}/mihomo-bin"
+cat >"${tmp17}/sup.sh" <<'EOS'
+"$1" 30 &
+printf '%s\n' "$!" >"$2"
+wait "$!" 2>/dev/null || true
+sleep 30
+EOS
+"${tmp17}/supervise-daemon" "${tmp17}/sup.sh" "${tmp17}/mihomo-bin" "${tmp17}/child.pid" &
+sup17=$!
+printf '%s\n' "$sup17" >"${tmp17}/mihomo.pid"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [[ -s "${tmp17}/child.pid" ]] && break
+    sleep 0.1
+done
+child17="$(cat "${tmp17}/child.pid" 2>/dev/null || true)"
+openrc_ok=1
+for f17 in install.sh mihomo.sh; do
+    {
+        printf '%s\n' 'init_sys=openrc'
+        printf 'BIN_FILE=%q\n' "${tmp17}/mihomo-bin"
+        fn_body "${ROOT_DIR}/${f17}" service_is_active | sed "s|/run/mihomo.pid|${tmp17}/mihomo.pid|g"
+    } >"${tmp17}/openrc-harness.sh"
+    bash -c 'source "$1"; service_is_active' _ "${tmp17}/openrc-harness.sh" 2>/dev/null || openrc_ok=0
+done
+# 子进程死了、supervisor 还在（崩溃拉起间隔）不算运行
+[[ -n "$child17" ]] && kill "$child17" 2>/dev/null || true
+sleep 0.3
+bash -c 'source "$1"; service_is_active' _ "${tmp17}/openrc-harness.sh" 2>/dev/null && openrc_ok=0
+kill "$sup17" 2>/dev/null || true
+wait "$sup17" 2>/dev/null || true
+if (( openrc_ok )); then
+    ok 'OpenRC supervisor pidfile + mihomo 子进程判断'
+else
+    bad 'OpenRC 运行判断误判 supervisor pidfile'
+fi
+
 rm -rf -- "$tmp17"
 
 # 汇总

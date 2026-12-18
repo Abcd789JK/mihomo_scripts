@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : install.sh
 # desc   : 一键安装 mihomo 内核、系统服务与管理面板并生成订阅配置
-# date   : 2026-12-18 21:20:19
+# date   : 2026-12-18 21:38:47
 # author : ChatGPT JK789
-# ver    : 2.6.30
+# ver    : 2.6.31
 # --------------------------------------------------
 
 # 与 mihomo.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.30"
+readonly SCRIPT_VERSION="2.6.31"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -1292,12 +1292,29 @@ service_is_active() {
         openrc)
             [[ -f /run/mihomo.pid ]] && pid=$(cat /run/mihomo.pid 2>/dev/null || true)
             [[ "$pid" =~ ^[0-9]+$ && -d "/proc/${pid}" ]] || return 1
-            # pid 可能已被复用：能读到 exe 时必须对得上，读不到才退回存在性判断
-            local exe="" bin_real=""
+            # pidfile 存的是 supervise-daemon 的 pid，mihomo 是它的子进程；exe 读不到退回存在性判断
+            local exe="" bin_real="" d="" key="" ppid="" child_exe=""
             exe=$(readlink "/proc/${pid}/exe" 2>/dev/null || true)
             bin_real=$(readlink -f "$BIN_FILE" 2>/dev/null || printf '%s' "$BIN_FILE")
-            [[ -z "$exe" || "$exe" == "$BIN_FILE" || "$exe" == "${BIN_FILE} (deleted)" \
-                || "$exe" == "$bin_real" || "$exe" == "${bin_real} (deleted)" ]]
+            if [[ -z "$exe" || "$exe" == "$BIN_FILE" || "$exe" == "${BIN_FILE} (deleted)" \
+                || "$exe" == "$bin_real" || "$exe" == "${bin_real} (deleted)" ]]; then
+                return 0
+            fi
+            [[ "${exe##*/}" == "supervise-daemon" || "${exe##*/}" == "supervise-daemon (deleted)" ]] || return 1
+            for d in /proc/[0-9]*; do
+                ppid=""
+                while read -r key ppid _; do
+                    [[ "$key" == "PPid:" ]] && break
+                    ppid=""
+                done <"${d}/status" 2>/dev/null || continue
+                [[ "$ppid" == "$pid" ]] || continue
+                child_exe=$(readlink "${d}/exe" 2>/dev/null || true)
+                if [[ "$child_exe" == "$BIN_FILE" || "$child_exe" == "${BIN_FILE} (deleted)" \
+                    || "$child_exe" == "$bin_real" || "$child_exe" == "${bin_real} (deleted)" ]]; then
+                    return 0
+                fi
+            done
+            return 1
             ;;
         *)
             return 1

@@ -1,5 +1,11 @@
 # 更新日志
 
+## [2.6.31] - 2026-12-18
+
+### 修复
+
+- OpenRC 运行判断误判：pidfile 存的是 supervise-daemon 的 pid，不是 mihomo 的，2.6.30 的 exe 核对导致重启成功也报失败、菜单停止误判已停止。改为核对 supervisor 及其 mihomo 子进程，子进程不在（崩溃拉起间隔）不算运行；smoke 增加 supervisor + 子进程的回归用例。
+
 ## [2.6.30] - 2026-12-18
 
 ### 修复
