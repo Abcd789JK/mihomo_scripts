@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : install.sh
 # desc   : 一键安装 mihomo 内核、系统服务与管理面板并生成订阅配置
-# date   : 2026-12-16 19:15:32
+# date   : 2026-12-18 09:50:11
 # author : ChatGPT JK789
-# ver    : 2.6.23
+# ver    : 2.6.24
 # --------------------------------------------------
 
 # 与 mihomo.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.23"
+readonly SCRIPT_VERSION="2.6.24"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -2646,8 +2646,6 @@ main() {
     acquire_lock
     resolve_self_path     # 必须在任何 cd 之前解析 $0，供安装成功后自删除使用
     print_script_header
-
-    log_info "脚本来源：GitHub main 分支"
 
     choose_channel        # 未指定 --channel 时交互询问，默认正式版
     install_mihomo
