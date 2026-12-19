@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : install.sh
 # desc   : 一键安装 mihomo 内核、系统服务与管理面板并生成订阅配置
-# date   : 2026-12-19 10:55:39
+# date   : 2026-12-19 11:00:17
 # author : ChatGPT JK789
-# ver    : 2.6.38
+# ver    : 2.6.39
 # --------------------------------------------------
 
 # 与 mihomo.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.38"
+readonly SCRIPT_VERSION="2.6.39"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -1323,6 +1323,25 @@ service_enable_toggle() { # $1=enable|disable
                 rc-update del -a mihomo >/dev/null 2>&1 9>&- || true
                 ! service_is_enabled
             fi
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# 判断是否已启用开机自启。
+service_is_enabled() {
+    case "$init_sys" in
+        systemd)
+            systemctl is-enabled --quiet mihomo 2>/dev/null
+            ;;
+        openrc)
+            local link
+            for link in /etc/runlevels/*/mihomo; do
+                [[ -e "$link" || -L "$link" ]] && return 0
+            done
+            return 1
             ;;
         *)
             return 1

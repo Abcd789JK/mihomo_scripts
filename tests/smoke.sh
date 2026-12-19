@@ -1746,7 +1746,9 @@ fi
     fn_body "${ROOT_DIR}/mihomo.sh" service_enable_toggle
     fn_body "${ROOT_DIR}/install.sh" service_enable_toggle | sed 's/service_enable_toggle/service_enable_toggle_install/'
 } >"${tmp17}/toggle-harness.sh"
-if bash -c 'source "$1"; enabled17=0; service_enable_toggle disable && service_enable_toggle_install disable && enabled17=1 && service_enable_toggle enable' _ "${tmp17}/toggle-harness.sh" 2>/dev/null; then
+if grep -q '^service_is_enabled()' "${ROOT_DIR}/install.sh" \
+    && grep -q '^service_is_enabled()' "${ROOT_DIR}/mihomo.sh" \
+    && bash -c 'source "$1"; enabled17=0; service_enable_toggle disable && service_enable_toggle_install disable && enabled17=1 && service_enable_toggle enable' _ "${tmp17}/toggle-harness.sh" 2>/dev/null; then
     ok 'OpenRC 自启开关以复核结果为准'
 else
     bad 'OpenRC 自启开关误报失败'

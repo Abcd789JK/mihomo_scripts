@@ -1,5 +1,11 @@
 # 更新日志
 
+## [2.6.39] - 2026-12-19
+
+### 修复
+
+- `install.sh` 缺 `service_is_enabled` 定义，OpenRC 安装启用自启时报 command not found 并误报失败（自启实际已加上）：补上与 `mihomo.sh` 相同的函数，smoke 增加两份定义守卫。
+
 ## [2.6.38] - 2026-12-19
 
 ### 变更
