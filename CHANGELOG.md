@@ -1,5 +1,11 @@
 # 更新日志
 
+## [2.6.40] - 2026-12-19
+
+### 变更
+
+- `mihomo.service` 改回官方版，只保留 `ExecStart=/root/mihomo/mihomo -d /root/mihomo` 路径；2.6.38 的网关增强（network-online、启动限流、能力集收敛）未在 Debian LXC 实测，撤回。`mihomo.openrc` 不变。
+
 ## [2.6.39] - 2026-12-19
 
 ### 修复
