@@ -4,7 +4,7 @@
 
 supervisor=supervise-daemon
 name="mihomo"
-description="Mihomo Kernel by MetaCubeX"
+description="mihomo Daemon, Another Clash Kernel."
 
 command="/root/mihomo/mihomo"
 command_args="-d /root/mihomo"
@@ -13,13 +13,13 @@ pidfile="/run/mihomo.pid"
 # supervisor 模式下忽略，回退 start-stop-daemon 时才用
 command_background=true
 
-# 崩溃 5 秒后拉起，60 秒内最多 5 次，与 systemd 启动限流对齐
+# 崩溃 5 秒后拉起，60 秒内最多 5 次，防崩溃循环
 respawn_delay=5
 respawn_max=5
 respawn_period=60
 
-# 文件句柄上限，与 systemd LimitNOFILE 对齐
-rc_ulimit="-n 1000000"
+# 进程数与文件句柄上限，与 systemd LimitNPROC/LimitNOFILE 对齐
+rc_ulimit="-n 1000000 -u 500"
 
 # 内核日志转发 syslog（不转发会被 supervise-daemon 丢弃）
 output_logger="/usr/bin/logger -t mihomo"
@@ -28,4 +28,26 @@ error_logger="/usr/bin/logger -t mihomo"
 depend() {
     need net
     after syslog sysctl nftables
+}
+
+# 与 systemd ExecStartPre 对齐
+start_pre() {
+    sleep 1
+}
+
+extra_commands="reload"
+description_reload="Reload configuration"
+
+# 与 systemd ExecReload 对齐：给 supervisor 的 mihomo 子进程发 HUP
+reload() {
+    local sup d ppid
+    sup=$(cat "$pidfile" 2>/dev/null) || return 1
+    for d in /proc/[0-9]*; do
+        ppid=$(awk '/^PPid:/ {print $2}' "$d/status" 2>/dev/null)
+        if [ "$ppid" = "$sup" ]; then
+            kill -HUP "${d#/proc/}"
+            return
+        fi
+    done
+    return 1
 }

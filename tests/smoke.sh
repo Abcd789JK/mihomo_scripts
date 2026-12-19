@@ -852,11 +852,13 @@ if grep -qF 'net.ipv6.conf.all.accept_ra=2' "${ROOT_DIR}/install.sh" \
 else
     bad 'check_ip_forward 缺 accept_ra=2（SLAAC 机器重启丢 IPv6 地址）'
 fi
-if grep -qF 'Wants=network-online.target' "${ROOT_DIR}/mihomo.service" \
-    && grep -qE '^After=.*network-online\.target' "${ROOT_DIR}/mihomo.service"; then
-    ok 'systemd 服务等待 network-online'
+if grep -qxF 'After=network.target NetworkManager.service systemd-networkd.service iwd.service' "${ROOT_DIR}/mihomo.service" \
+    && grep -qxF 'ExecStart=/root/mihomo/mihomo -d /root/mihomo' "${ROOT_DIR}/mihomo.service" \
+    && grep -qxF 'CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE' "${ROOT_DIR}/mihomo.service" \
+    && ! grep -qE '^(Wants|StartLimit|RestartSec)=' "${ROOT_DIR}/mihomo.service"; then
+    ok 'systemd 服务除路径外与官方一致'
 else
-    bad 'mihomo.service 未等待 network-online.target'
+    bad 'mihomo.service 未与官方对齐'
 fi
 if grep -qE '^\s*ip: &ip \{.*proxy: 默认\}' "${ROOT_DIR}/config.yaml" \
     && grep -qE '^\s*domain: &domain \{.*proxy: 默认\}' "${ROOT_DIR}/config.yaml"; then
@@ -1625,8 +1627,8 @@ grep -q 'needs.verify.outputs.sha' "${ROOT_DIR}/.github/workflows/release.yml" |
 grep -q '8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198' "${ROOT_DIR}/.github/workflows/ci.yml" || fix2_bad=1
 grep -q '8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198' "${ROOT_DIR}/.github/workflows/release.yml" || fix2_bad=1
 grep -q 'draft' "${ROOT_DIR}/.github/workflows/release.yml" || fix2_bad=1
-grep -q 'CAP_SYS_PTRACE' "${ROOT_DIR}/mihomo.service" && fix2_bad=1
-grep -q 'StartLimitBurst' "${ROOT_DIR}/mihomo.service" || fix2_bad=1
+grep -q 'CAP_SYS_PTRACE' "${ROOT_DIR}/mihomo.service" || fix2_bad=1
+grep -q 'StartLimitBurst' "${ROOT_DIR}/mihomo.service" && fix2_bad=1
 grep -q 'BASH_VERSINFO' "${ROOT_DIR}/install.sh" || fix2_bad=1
 grep -q 'BASH_VERSINFO' "${ROOT_DIR}/mihomo.sh" || fix2_bad=1
 grep -q 'respawn_max=5' "${ROOT_DIR}/mihomo.openrc" || fix2_bad=1
@@ -1785,7 +1787,7 @@ grep -qE 'runlevels/(boot|default)/nftables|nftables.*运行级别' "${ROOT_DIR}
 grep -q '^    after syslog sysctl nftables$' "${ROOT_DIR}/mihomo.openrc" || alpine_bad=1
 grep -q '^output_logger="/usr/bin/logger -t mihomo"$' "${ROOT_DIR}/mihomo.openrc" || alpine_bad=1
 grep -q '^error_logger="/usr/bin/logger -t mihomo"$' "${ROOT_DIR}/mihomo.openrc" || alpine_bad=1
-grep -q '^rc_ulimit="-n 1000000"$' "${ROOT_DIR}/mihomo.openrc" || alpine_bad=1
+grep -q '^rc_ulimit="-n 1000000 -u 500"$' "${ROOT_DIR}/mihomo.openrc" || alpine_bad=1
 grep -q 'container: alpine:3.25' "${ROOT_DIR}/.github/workflows/ci.yml" || alpine_bad=1
 grep -q 'procps-ng' "${ROOT_DIR}/.github/workflows/ci.yml" || alpine_bad=1
 grep -q 'dns.listen' "${ROOT_DIR}/README.md" || alpine_bad=1

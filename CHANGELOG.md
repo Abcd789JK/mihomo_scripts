@@ -1,5 +1,12 @@
 # 更新日志
 
+## [2.6.37] - 2026-12-19
+
+### 变更
+
+- `mihomo.service` 除 `ExecStart` 保留 `/root/mihomo/mihomo -d /root/mihomo` 外与官方一致：去掉自加的 network-online 等待、启动限流和 `RestartSec`，能力集恢复官方七项。
+- `mihomo.openrc` 对齐官方：描述一致，`rc_ulimit` 补进程数上限，`start_pre` 睡 1 秒对应 `ExecStartPre`，新增 `reload` 给子进程发 HUP 对应 `ExecReload`；supervisor、respawn 限次、syslog 转发和 depend 顺序是 OpenRC 必需项，保留。已装机器需重装或手动更新服务文件后重启服务。
+
 ## [2.6.36] - 2026-12-19
 
 ### 修复
