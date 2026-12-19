@@ -1719,6 +1719,36 @@ else
     bad '/proc 扫描竞态会漏 No such file 报错'
 fi
 
+# OpenRC 崩溃限次放弃后状态是 stopped 不是 crashed（Alpine 实测）：配置校验不过算异常
+{
+    printf '%s\n' 'init_sys=openrc'
+    printf 'BIN_FILE=%q\n' "${tmp17}/mihomo-bin"
+    printf 'CONFIG_FILE=%q\n' "${tmp17}/config.yaml"
+    printf '%s\n' 'rc-service() { printf "* status: stopped\n"; }'
+    printf '%s\n' 'config_test() { return 1; }'
+    fn_body "${ROOT_DIR}/mihomo.sh" service_is_crashed
+} >"${tmp17}/crashed-harness.sh"
+touch "${tmp17}/config.yaml"
+if bash -c 'source "$1"; service_is_crashed' _ "${tmp17}/crashed-harness.sh" 2>/dev/null; then
+    ok 'OpenRC 崩溃放弃（stopped+配置坏）判异常'
+else
+    bad 'OpenRC 崩溃放弃未判异常，菜单会显示已停止'
+fi
+
+# rc-update del -a 对不在的 runlevel 报错并返回 1（Alpine 实测）：以复核结果为准
+{
+    printf '%s\n' 'init_sys=openrc' 'enabled17=0'
+    printf '%s\n' 'rc-update() { return 1; }'
+    printf '%s\n' 'service_is_enabled() { (( enabled17 )); }'
+    fn_body "${ROOT_DIR}/mihomo.sh" service_enable_toggle
+    fn_body "${ROOT_DIR}/install.sh" service_enable_toggle | sed 's/service_enable_toggle/service_enable_toggle_install/'
+} >"${tmp17}/toggle-harness.sh"
+if bash -c 'source "$1"; enabled17=0; service_enable_toggle disable && service_enable_toggle_install disable && enabled17=1 && service_enable_toggle enable' _ "${tmp17}/toggle-harness.sh" 2>/dev/null; then
+    ok 'OpenRC 自启开关以复核结果为准'
+else
+    bad 'OpenRC 自启开关误报失败'
+fi
+
 # OpenRC 开机要加载 sysctl.d：check_ip_forward 必须把 sysctl 加入 boot
 mkdir -p "${tmp17}/sysctl.d"
 touch "${tmp17}/sysctl-init"

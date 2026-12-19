@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : mihomo.sh
 # desc   : mihomo 内核与订阅配置的交互式管理脚本
-# date   : 2026-12-19 10:20:00
+# date   : 2026-12-19 10:39:35
 # author : ChatGPT JK789
-# ver    : 2.6.34
+# ver    : 2.6.35
 # --------------------------------------------------
 
 # 与 install.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.34"
+readonly SCRIPT_VERSION="2.6.35"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -474,10 +474,13 @@ service_enable_toggle() { # $1=enable|disable
             ;;
         openrc)
             # 同 service_do：不把锁描述符 9 传给 OpenRC 的子进程
+            # del -a 对不在的 runlevel 报错返回 1，以复核结果为准
             if [[ "$1" == "enable" ]]; then
-                rc-update add mihomo default >/dev/null 2>&1 9>&-
+                rc-update add mihomo default >/dev/null 2>&1 9>&- || true
+                service_is_enabled
             else
-                rc-update del -a mihomo >/dev/null 2>&1 9>&-
+                rc-update del -a mihomo >/dev/null 2>&1 9>&- || true
+                ! service_is_enabled
             fi
             ;;
         *)
@@ -593,12 +596,13 @@ service_is_enabled() {
     esac
 }
 
-# OpenRC 崩溃限次放弃后状态为 crashed
+# OpenRC 崩溃限次放弃后状态为 stopped（Alpine 实测），配置校验不过也算异常
 service_is_crashed() {
     [[ "$init_sys" == "openrc" ]] || return 1
     local out=""
     out=$(rc-service mihomo status 2>/dev/null || true)
-    grep -qi 'crashed' <<<"$out"
+    grep -qi 'crashed' <<<"$out" && return 0
+    [[ -x "$BIN_FILE" && -f "$CONFIG_FILE" ]] && ! config_test "$CONFIG_FILE" >/dev/null 2>&1
 }
 
 # curl 优先，无则 wget；不自动装依赖
