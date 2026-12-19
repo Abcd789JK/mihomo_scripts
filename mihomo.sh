@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : mihomo.sh
 # desc   : mihomo 内核与订阅配置的交互式管理脚本
-# date   : 2026-12-18 22:19:01
+# date   : 2026-12-19 10:20:00
 # author : ChatGPT JK789
-# ver    : 2.6.33
+# ver    : 2.6.34
 # --------------------------------------------------
 
 # 与 install.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.33"
+readonly SCRIPT_VERSION="2.6.34"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -510,7 +510,7 @@ service_is_active() {
                 while read -r key ppid _; do
                     [[ "$key" == "PPid:" ]] && break
                     ppid=""
-                done <"${d}/status" 2>/dev/null || continue
+                done 2>/dev/null <"${d}/status" || continue
                 [[ "$ppid" == "$pid" ]] || continue
                 child_exe=$(readlink "${d}/exe" 2>/dev/null || true)
                 if [[ "$child_exe" == "$BIN_FILE" || "$child_exe" == "${BIN_FILE} (deleted)" \
@@ -716,7 +716,7 @@ stop_job_tree() { # $1=pid
         next=()
         for stat in /proc/[0-9]*/stat; do
             [[ -r "$stat" ]] || continue
-            content=$(<"$stat") || continue
+            { content=$(<"$stat"); } 2>/dev/null || continue
             rest="${content##*) }"
             read -ra fields <<<"$rest" || continue
             for p in "${frontier[@]}"; do

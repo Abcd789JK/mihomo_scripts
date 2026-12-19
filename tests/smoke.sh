@@ -1706,6 +1706,19 @@ else
     bad 'OpenRC 运行判断误判 supervisor pidfile 或 respawn 间隔'
 fi
 
+# 扫 /proc 时短命进程退出不能漏报错：重定向顺序错了 2>/dev/null 挡不住
+proc_race_bad=0
+for f17 in install.sh mihomo.sh; do
+    grep -qF 'done <"${d}/status" 2>/dev/null' "${ROOT_DIR}/${f17}" && proc_race_bad=1
+    grep -qF 'done 2>/dev/null <"${d}/status"' "${ROOT_DIR}/${f17}" || proc_race_bad=1
+    grep -qE '^[[:space:]]*content=\$\(<"\$stat"\)' "${ROOT_DIR}/${f17}" && proc_race_bad=1
+done
+if (( proc_race_bad == 0 )); then
+    ok '/proc 扫描竞态不漏报错'
+else
+    bad '/proc 扫描竞态会漏 No such file 报错'
+fi
+
 # OpenRC 开机要加载 sysctl.d：check_ip_forward 必须把 sysctl 加入 boot
 mkdir -p "${tmp17}/sysctl.d"
 touch "${tmp17}/sysctl-init"
