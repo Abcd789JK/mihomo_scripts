@@ -18,6 +18,9 @@ respawn_delay=5
 respawn_max=5
 respawn_period=60
 
+# 文件句柄上限，与 systemd LimitNOFILE 对齐
+rc_ulimit="-n 1000000"
+
 # 内核日志转发 syslog（不转发会被 supervise-daemon 丢弃）
 output_logger="/usr/bin/logger -t mihomo"
 error_logger="/usr/bin/logger -t mihomo"

@@ -1785,6 +1785,7 @@ grep -qE 'runlevels/(boot|default)/nftables|nftables.*运行级别' "${ROOT_DIR}
 grep -q '^    after syslog sysctl nftables$' "${ROOT_DIR}/mihomo.openrc" || alpine_bad=1
 grep -q '^output_logger="/usr/bin/logger -t mihomo"$' "${ROOT_DIR}/mihomo.openrc" || alpine_bad=1
 grep -q '^error_logger="/usr/bin/logger -t mihomo"$' "${ROOT_DIR}/mihomo.openrc" || alpine_bad=1
+grep -q '^rc_ulimit="-n 1000000"$' "${ROOT_DIR}/mihomo.openrc" || alpine_bad=1
 grep -q 'container: alpine:3.25' "${ROOT_DIR}/.github/workflows/ci.yml" || alpine_bad=1
 grep -q 'procps-ng' "${ROOT_DIR}/.github/workflows/ci.yml" || alpine_bad=1
 grep -q 'dns.listen' "${ROOT_DIR}/README.md" || alpine_bad=1
