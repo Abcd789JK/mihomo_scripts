@@ -342,10 +342,12 @@ dnf install -y curl git wget nano bash
 **Alpine**
 
 ```bash
-sed -i 's/dl-cdn.alpinelinux.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apk/repositories
+sed -i -E 's|dl-cdn.alpinelinux.org|mirrors.tuna.tsinghua.edu.cn|g; s|/v3\.[0-9]+/|/v3.25/|g' /etc/apk/repositories && apk update && apk upgrade --available
 apk update && apk upgrade
 apk add curl git wget nano bash
 ```
+
+升级到哪个版本就改成哪个版本名，比如 Alpine 从 3.25 升到 3.26
 
 **Arch**
 
