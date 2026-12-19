@@ -1,5 +1,11 @@
 # 更新日志
 
+## [2.6.38] - 2026-12-19
+
+### 变更
+
+- `mihomo.service` 恢复网关增强版：等 network-online 再启动、崩溃 5 秒重启且 60 秒限 5 次、能力集只留 NET_ADMIN/NET_RAW/NET_BIND_SERVICE；官方其余字段（描述、进程数与句柄上限、启动前睡 1 秒、reload 发 HUP）和 `/root/mihomo` 路径不变。`mihomo.openrc` 保持 2.6.37 的等价对齐加 OpenRC 必需项。
+
 ## [2.6.37] - 2026-12-19
 
 ### 变更
