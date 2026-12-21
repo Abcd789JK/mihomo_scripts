@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : mihomo.sh
 # desc   : mihomo 内核与订阅配置的交互式管理脚本
-# date   : 2026-12-19 11:02:53
+# date   : 2026-12-21 11:09:51
 # author : ChatGPT JK789
-# ver    : 2.6.40
+# ver    : 2.6.41
 # --------------------------------------------------
 
 # 与 install.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.40"
+readonly SCRIPT_VERSION="2.6.41"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -3393,7 +3393,7 @@ update_shell() {
     # 优先锁定到具体提交，避免"先查版本、再下载浮动地址"造成制品与版本错位。
     if pinned_commit="$(fetch_pinned_commit "$SHELL_REPO")"; then
         source_url="https://raw.githubusercontent.com/${SHELL_REPO}/${pinned_commit}/mihomo.sh"
-        log_info "已锁定远端提交：${pinned_commit}"
+        log_info "已锁定远端提交：${pinned_commit:0:7}"
     else
         source_url="$SHELL_URL"
         log_warn "无法锁定远端提交（GitHub 不可达），改用分支地址下载"
