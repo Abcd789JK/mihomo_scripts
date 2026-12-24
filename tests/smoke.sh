@@ -1138,11 +1138,12 @@ if awk '
     injobs && /^  [a-z-]+:/ { job = $1; sub(/:/, "", job) }
     injobs && job == "verify" && /bash tests\/smoke\.sh/ { smoke = 1 }
     injobs && job == "verify" && /shellcheck -S warning/ { sc = 1 }
-    injobs && job == "release" && /^    needs: verify$/ { needs = 1 }
+    injobs && job == "verify-alpine" && /bash tests\/smoke\.sh/ { alpine = 1 }
+    injobs && job == "release" && /^    needs: \[verify, verify-alpine\]$/ { needs = 1 }
     /continue-on-error/ { coe = 1 }
-    END { exit !(smoke && sc && needs && !coe) }
+    END { exit !(smoke && sc && alpine && needs && !coe) }
 ' "${ROOT_DIR}/.github/workflows/release.yml"; then
-    ok 'release 发版前先过 smoke + shellcheck'
+    ok 'release 发版前先过 smoke + shellcheck + Alpine smoke'
 else
     bad 'release 未设置发版前置检查'
 fi
