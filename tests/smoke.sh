@@ -688,7 +688,7 @@ printf 'secret: a*b!c\n' >"${tmp_dir}/cfg-star.yaml"
 [[ "$(read_secret "${tmp_dir}/cfg-star.yaml")" == 'a*b!c' ]] || anchor_secret_ok=0
 if (( anchor_secret_ok )); then ok 'secret 锚点/别名/标签形态被拦下且不改文件，值内 &*! 不误拦'; else bad 'secret 锚点/别名/标签形态未拦下或误拦'; fi
 
-# 双引号密钥 \uXXXX 解码：与 \xHH 共存、中文、代理对、非法序列不吞字、\0 为 NUL 字节
+# 双引号密钥 \uXXXX 解码：与 \xHH 共存、中文、代理对、非法序列不吞字、\0 解码为空（BusyBox awk 不输出 NUL、bash 存不了，两平台一致）
 printf '%s\n' 'secret: "a\u0041b"' >"${tmp_dir}/cfg-uni.yaml"
 if [[ "$(read_secret "${tmp_dir}/cfg-uni.yaml")" == 'aAb' ]]; then ok '双引号密钥 \u 转义读回'; else bad '双引号密钥 \u 转义读回异常'; fi
 printf '%s\n' 'secret: "x\x42\u4e2d"' >"${tmp_dir}/cfg-uni2.yaml"
@@ -699,7 +699,7 @@ printf '%s\n' 'secret: "a\u00zzb"' >"${tmp_dir}/cfg-uni4.yaml"
 if [[ "$(read_secret "${tmp_dir}/cfg-uni4.yaml")" == 'au00zzb' ]]; then ok '双引号密钥非法 \u 不吞字'; else bad '双引号密钥非法 \u 处理异常'; fi
 printf '%s\n' 'secret: "a\0b"' >"${tmp_dir}/cfg-nul.yaml"
 bash -c 'source "$1"; read_controller_secret "$2"' _ "$harness" "${tmp_dir}/cfg-nul.yaml" >"${tmp_dir}/nul.out"
-if [[ "$(od -An -tx1 "${tmp_dir}/nul.out" | tr -d ' \n')" == '610062' ]]; then ok '双引号密钥 \0 读回 NUL 字节'; else bad '双引号密钥 \0 读回异常'; fi
+if [[ "$(od -An -tx1 "${tmp_dir}/nul.out" | tr -d ' \n')" == '6162' ]]; then ok '双引号密钥 \0 解码为空'; else bad '双引号密钥 \0 读回异常'; fi
 
 # escape_yaml_dq：控制字符与引号/反斜杠完整转义
 escape_out="$(bash -c 'source "$1"; escape_yaml_dq "$2"' _ "$harness" "$(printf 'a\tb\nc"d\\e')")"
