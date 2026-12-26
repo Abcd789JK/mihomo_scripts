@@ -636,6 +636,101 @@ if [[ "$(panel "${tmp_dir}/cfg6.yaml")" == 'http://127.0.0.1:9090/ui' ]]; then o
 printf 'external-controller: "0.0.0.0:9091" # 面板\n' >"${tmp_dir}/cfg7.yaml"
 if [[ "$(panel "${tmp_dir}/cfg7.yaml")" == 'http://192.0.2.5:9091/ui' ]]; then ok '带引号通配面板地址解析'; else bad '带引号通配面板地址解析异常'; fi
 
+# T-20261226-06：面板密钥与 external-controller 解析回归（临时假密钥）
+# 空 secret 带行尾注释：ensure 必须真的写进文件，不能只输出新密钥
+empty_secret_ok=1
+for empty_form in 'secret: # 注释' 'secret: "" # 注释' "secret: '' # 注释" 'secret: null' 'secret: ~'; do
+    printf '%s\n' "$empty_form" >"${tmp_dir}/cfg-empty.yaml"
+    ensure_out="$(bash -c 'source "$1"; ensure_controller_secret "$2" "$3"' _ "$harness" "${tmp_dir}/cfg-empty.yaml" 'FakeKey123')"
+    [[ "$ensure_out" == 'FakeKey123' ]] || empty_secret_ok=0
+    [[ "$(read_secret "${tmp_dir}/cfg-empty.yaml")" == 'FakeKey123' ]] || empty_secret_ok=0
+    [[ "$(grep -c '^secret:' "${tmp_dir}/cfg-empty.yaml")" -eq 1 ]] || empty_secret_ok=0
+done
+if (( empty_secret_ok )); then ok '空 secret（注释/空引号/null/~）ensure 真写入且只留一个键'; else bad '空 secret ensure 未真写入或重复键'; fi
+
+# 块标量带缩进指示符同样要拦，不能把 |2 当密钥本身
+block_secret_ok=1
+for block_form in 'secret: |' 'secret: |2' 'secret: >-2' 'secret: |+2 # 注释'; do
+    printf '%s\n  FakeKey123\n' "$block_form" >"${tmp_dir}/cfg-block.yaml"
+    bash -c 'source "$1"; reject_variant_keys "$2"' _ "$harness" "${tmp_dir}/cfg-block.yaml" 2>/dev/null && block_secret_ok=0
+done
+if (( block_secret_ok )); then ok 'secret 块标量（含缩进指示符）被 reject_variant_keys 拦下'; else bad 'secret 块标量未被拦下'; fi
+
+# 重复/带引号 secret 键与流式 proxy-providers 拦下，规范写法放行
+variant2_ok=1
+printf 'secret: "a"\nsecret: "b"\n' >"${tmp_dir}/cfg-dup.yaml"
+bash -c 'source "$1"; reject_variant_keys "$2"' _ "$harness" "${tmp_dir}/cfg-dup.yaml" 2>/dev/null && variant2_ok=0
+printf '"secret": "a"\n' >"${tmp_dir}/cfg-qkey.yaml"
+bash -c 'source "$1"; reject_variant_keys "$2"' _ "$harness" "${tmp_dir}/cfg-qkey.yaml" 2>/dev/null && variant2_ok=0
+printf 'secret: "a" # 注释\nproxy-providers: # 注释\n' >"${tmp_dir}/cfg-canon.yaml"
+bash -c 'source "$1"; reject_variant_keys "$2"' _ "$harness" "${tmp_dir}/cfg-canon.yaml" 2>/dev/null || variant2_ok=0
+if (( variant2_ok )); then ok '重复/带引号 secret 键拦下，规范键带注释放行'; else bad 'reject_variant_keys 变体判定异常'; fi
+
+# 读密钥：无引号行尾注释、值内 #、双引号 \x 转义
+printf 'secret: abc # 注释\n' >"${tmp_dir}/cfg-plain.yaml"
+if [[ "$(read_secret "${tmp_dir}/cfg-plain.yaml")" == 'abc' ]]; then ok '无引号密钥去掉行尾注释'; else bad '无引号密钥行尾注释处理异常'; fi
+printf 'secret: abc#def\n' >"${tmp_dir}/cfg-hash.yaml"
+if [[ "$(read_secret "${tmp_dir}/cfg-hash.yaml")" == 'abc#def' ]]; then ok '无引号密钥值内 # 保留'; else bad '无引号密钥值内 # 被误删'; fi
+printf '%s\n' 'secret: "a\x41b"' >"${tmp_dir}/cfg-hex.yaml"
+if [[ "$(read_secret "${tmp_dir}/cfg-hex.yaml")" == 'aAb' ]]; then ok '双引号密钥 \x 转义读回'; else bad '双引号密钥 \x 转义读回异常'; fi
+
+# 锚点/别名/标签形态 secret：拦下报错且不改文件，不能把 &a/!!str 当密钥本身
+anchor_secret_ok=1
+for anchor_form in 'secret: &a FakeKey123' 'secret: *a' 'secret: !!str FakeKey123' 'secret: !mytag FakeKey123' 'secret: &a "FakeKey123"' 'secret: &a' 'secret: !!str'; do
+    printf '%s\n' "$anchor_form" >"${tmp_dir}/cfg-anchor.yaml"
+    bash -c 'source "$1"; reject_variant_keys "$2"' _ "$harness" "${tmp_dir}/cfg-anchor.yaml" 2>/dev/null && anchor_secret_ok=0
+    bash -c 'source "$1"; ensure_controller_secret "$2" "$3" >/dev/null' _ "$harness" "${tmp_dir}/cfg-anchor.yaml" 'NewKey456' 2>/dev/null && anchor_secret_ok=0
+    [[ "$(cat "${tmp_dir}/cfg-anchor.yaml")" == "$anchor_form" ]] || anchor_secret_ok=0
+done
+printf 'secret: abc&def\n' >"${tmp_dir}/cfg-amp.yaml"
+[[ "$(read_secret "${tmp_dir}/cfg-amp.yaml")" == 'abc&def' ]] || anchor_secret_ok=0
+printf 'secret: a*b!c\n' >"${tmp_dir}/cfg-star.yaml"
+[[ "$(read_secret "${tmp_dir}/cfg-star.yaml")" == 'a*b!c' ]] || anchor_secret_ok=0
+if (( anchor_secret_ok )); then ok 'secret 锚点/别名/标签形态被拦下且不改文件，值内 &*! 不误拦'; else bad 'secret 锚点/别名/标签形态未拦下或误拦'; fi
+
+# 双引号密钥 \uXXXX 解码：与 \xHH 共存、中文、代理对、非法序列不吞字、\0 为 NUL 字节
+printf '%s\n' 'secret: "a\u0041b"' >"${tmp_dir}/cfg-uni.yaml"
+if [[ "$(read_secret "${tmp_dir}/cfg-uni.yaml")" == 'aAb' ]]; then ok '双引号密钥 \u 转义读回'; else bad '双引号密钥 \u 转义读回异常'; fi
+printf '%s\n' 'secret: "x\x42\u4e2d"' >"${tmp_dir}/cfg-uni2.yaml"
+if [[ "$(read_secret "${tmp_dir}/cfg-uni2.yaml")" == 'xB中' ]]; then ok '双引号密钥 \x 与 \u 共存读回'; else bad '双引号密钥 \x 与 \u 共存读回异常'; fi
+printf '%s\n' 'secret: "\uD83D\uDE00"' >"${tmp_dir}/cfg-uni3.yaml"
+if [[ "$(read_secret "${tmp_dir}/cfg-uni3.yaml")" == '😀' ]]; then ok '双引号密钥 \u 代理对读回'; else bad '双引号密钥 \u 代理对读回异常'; fi
+printf '%s\n' 'secret: "a\u00zzb"' >"${tmp_dir}/cfg-uni4.yaml"
+if [[ "$(read_secret "${tmp_dir}/cfg-uni4.yaml")" == 'au00zzb' ]]; then ok '双引号密钥非法 \u 不吞字'; else bad '双引号密钥非法 \u 处理异常'; fi
+printf '%s\n' 'secret: "a\0b"' >"${tmp_dir}/cfg-nul.yaml"
+bash -c 'source "$1"; read_controller_secret "$2"' _ "$harness" "${tmp_dir}/cfg-nul.yaml" >"${tmp_dir}/nul.out"
+if [[ "$(od -An -tx1 "${tmp_dir}/nul.out" | tr -d ' \n')" == '610062' ]]; then ok '双引号密钥 \0 读回 NUL 字节'; else bad '双引号密钥 \0 读回异常'; fi
+
+# escape_yaml_dq：控制字符与引号/反斜杠完整转义
+escape_out="$(bash -c 'source "$1"; escape_yaml_dq "$2"' _ "$harness" "$(printf 'a\tb\nc"d\\e')")"
+if [[ "$escape_out" == 'a\tb\nc\"d\\e' ]]; then ok 'escape_yaml_dq 转义 tab/换行/引号/反斜杠'; else bad 'escape_yaml_dq 转义异常'; fi
+
+# ensure：已有非空密钥原样保留不改文件；无 secret 时插到 external-controller 之后
+printf 'external-controller: 127.0.0.1:9090\nsecret: "KeepMe123"\n' >"${tmp_dir}/cfg-keep.yaml"
+keep_before="$(cat "${tmp_dir}/cfg-keep.yaml")"
+ensure_out="$(bash -c 'source "$1"; ensure_controller_secret "$2" "$3"' _ "$harness" "${tmp_dir}/cfg-keep.yaml" 'FakeKey123')"
+if [[ "$ensure_out" == 'KeepMe123' && "$(cat "${tmp_dir}/cfg-keep.yaml")" == "$keep_before" ]]; then
+    ok '已有非空密钥保留且不改文件'
+else
+    bad '已有非空密钥被改动'
+fi
+printf 'mixed-port: 7890\nexternal-controller: 127.0.0.1:9090\nallow-lan: true\n' >"${tmp_dir}/cfg-insert.yaml"
+bash -c 'source "$1"; ensure_controller_secret "$2" "$3" >/dev/null' _ "$harness" "${tmp_dir}/cfg-insert.yaml" 'FakeKey123'
+insert_order="$(grep -n -E '^(external-controller|secret|allow-lan):' "${tmp_dir}/cfg-insert.yaml" | cut -d: -f2 | paste -sd, -)"
+if [[ "$insert_order" == 'external-controller,secret,allow-lan' && "$(read_secret "${tmp_dir}/cfg-insert.yaml")" == 'FakeKey123' ]]; then
+    ok '无 secret 时插到 external-controller 之后'
+else
+    bad 'secret 插入位置异常'
+fi
+
+# controller_parts/panel_url：无端口 IPv6、仅端口、缺失 external-controller
+printf 'external-controller: [::1]\n' >"${tmp_dir}/cfg-v6noport.yaml"
+if [[ "$(panel "${tmp_dir}/cfg-v6noport.yaml")" == 'http://[::1]:9090/ui' ]]; then ok 'IPv6 无端口面板地址用默认端口'; else bad 'IPv6 无端口面板地址异常'; fi
+printf 'external-controller: :9092\n' >"${tmp_dir}/cfg-portonly.yaml"
+if [[ "$(panel "${tmp_dir}/cfg-portonly.yaml")" == 'http://192.0.2.5:9092/ui' ]]; then ok '仅端口面板地址用本机 IPv4'; else bad '仅端口面板地址异常'; fi
+printf 'mixed-port: 7890\n' >"${tmp_dir}/cfg-noctrl.yaml"
+if [[ "$(panel "${tmp_dir}/cfg-noctrl.yaml")" == 'http://192.0.2.5:9090/ui' ]]; then ok '缺失 external-controller 用默认面板地址'; else bad '缺失 external-controller 面板地址异常'; fi
+
 # 运行锁（flock 模式）：互斥 / 伪造环境变量 / 符号链接预埋
 lockhome="${tmp_dir}/lockhome"
 if command -v flock >/dev/null 2>&1; then
