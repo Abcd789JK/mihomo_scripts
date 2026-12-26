@@ -5,7 +5,7 @@
 ### 修复
 
 - 面板密钥解析：空 `secret` 带行尾注释或写成 `null`/`~` 时，`ensure_controller_secret` 只输出新密钥却不写入文件，现正确替换写入；`secret` 块标量带缩进指示符（如 `|2`、`>-2`）现被 `reject_variant_keys` 拦下，不再把指示符当密钥；`external-controller: [::1]` 无端口时面板地址现用默认端口 9090。smoke 新增对应回归用例（T-20261226-06）。
-- 审计补修（同版 2.6.42）：`secret` 锚点/别名/标签写法（如 `&a 值`、`*a`、`!!str 值`）现被 `reject_variant_keys` 拦下报错且不改文件，不再把锚点/标签当密钥本身；双引号密钥的 `\uXXXX` 转义（含代理对）现正确解码并与 `\xHH` 共存，`\0` 读回 NUL 字节。smoke 新增对应回归用例。
+- 审计补修（同版 2.6.42）：`secret` 锚点/别名/标签写法（如 `&a 值`、`*a`、`!!str 值`）现被 `reject_variant_keys` 拦下报错且不改文件，不再把锚点/标签当密钥本身；双引号密钥的 `\uXXXX` 转义（含代理对）现正确解码并与 `\xHH` 共存。smoke 新增对应回归用例。
 - 紧急补修（同版 2.6.42）：合并后 Alpine smoke 失败——BusyBox awk 的 `sprintf("%c",0)` 不输出 NUL、bash 变量也存不了 NUL，`\\0`（及 `\\x00`/`\\u0000`）现统一解码为空，gawk 与 BusyBox awk 两平台一致；smoke 期望同步改为 `6162`。
 
 ## [2.6.41] - 2026-12-21
