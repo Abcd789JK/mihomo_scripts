@@ -705,6 +705,15 @@ if [[ "$(od -An -tx1 "${tmp_dir}/nul.out" | tr -d ' \n')" == '6162' ]]; then ok 
 escape_out="$(bash -c 'source "$1"; escape_yaml_dq "$2"' _ "$harness" "$(printf 'a\tb\nc"d\\e')")"
 if [[ "$escape_out" == 'a\tb\nc\"d\\e' ]]; then ok 'escape_yaml_dq 转义 tab/换行/引号/反斜杠'; else bad 'escape_yaml_dq 转义异常'; fi
 
+# escape_yaml_dq：其余控制字符与 DEL 转 \xHH，不裸写非法 YAML
+escape_ctrl="$(bash -c 'source "$1"; escape_yaml_dq "$2"' _ "$harness" "$(printf 'a\001b\037c\177d')")"
+if [[ "$escape_ctrl" == 'a\x01b\x1fc\x7fd' ]]; then ok 'escape_yaml_dq 其余控制字符转 \\xHH'; else bad 'escape_yaml_dq 控制字符裸写'; fi
+
+# read_controller_secret：未闭合引号不读残值
+printf '%s\n' 'secret: "abc' >"${tmp_dir}/cfg-unclosed-dq.yaml"
+printf '%s\n' "secret: 'abc" >"${tmp_dir}/cfg-unclosed-sq.yaml"
+if [[ -z "$(read_secret "${tmp_dir}/cfg-unclosed-dq.yaml")" && -z "$(read_secret "${tmp_dir}/cfg-unclosed-sq.yaml")" ]]; then ok '未闭合引号密钥不读残值'; else bad '未闭合引号读出残值'; fi
+
 # ensure：已有非空密钥原样保留不改文件；无 secret 时插到 external-controller 之后
 printf 'external-controller: 127.0.0.1:9090\nsecret: "KeepMe123"\n' >"${tmp_dir}/cfg-keep.yaml"
 keep_before="$(cat "${tmp_dir}/cfg-keep.yaml")"
@@ -730,6 +739,23 @@ printf 'external-controller: :9092\n' >"${tmp_dir}/cfg-portonly.yaml"
 if [[ "$(panel "${tmp_dir}/cfg-portonly.yaml")" == 'http://192.0.2.5:9092/ui' ]]; then ok '仅端口面板地址用本机 IPv4'; else bad '仅端口面板地址异常'; fi
 printf 'mixed-port: 7890\n' >"${tmp_dir}/cfg-noctrl.yaml"
 if [[ "$(panel "${tmp_dir}/cfg-noctrl.yaml")" == 'http://192.0.2.5:9090/ui' ]]; then ok '缺失 external-controller 用默认面板地址'; else bad '缺失 external-controller 面板地址异常'; fi
+
+# panel_url 非法地址回退默认端口
+printf 'external-controller: ::1\n' >"${tmp_dir}/cfg-barev6.yaml"
+printf 'external-controller: ::\n' >"${tmp_dir}/cfg-barewild.yaml"
+printf 'external-controller: 127.0.0.1:\n' >"${tmp_dir}/cfg-emptyport.yaml"
+printf 'external-controller: 127.0.0.1:abc\n' >"${tmp_dir}/cfg-badport.yaml"
+printf 'external-controller: 127.0.0.1:99999\n' >"${tmp_dir}/cfg-bigport.yaml"
+printf 'external-controller: 9092\n' >"${tmp_dir}/cfg-numhost.yaml"
+printf 'external-controller: [fe80::1%%eth0]:9090\n' >"${tmp_dir}/cfg-zone.yaml"
+printf 'external-controller: ho st:9090\n' >"${tmp_dir}/cfg-spacehost.yaml"
+printf 'external-controller: host_name!:9090\n' >"${tmp_dir}/cfg-badhost.yaml"
+printf 'external-controller: [a:b:c]:9090\n' >"${tmp_dir}/cfg-badv6.yaml"
+printf 'external-controller: 127.0.0.1:09090\n' >"${tmp_dir}/cfg-leadzero.yaml"
+printf '%s\n' "secret: 'it''s'" >"${tmp_dir}/cfg-sqdouble.yaml"
+if [[ "$(panel "${tmp_dir}/cfg-spacehost.yaml")" == 'http://192.0.2.5:9090/ui' && "$(panel "${tmp_dir}/cfg-badhost.yaml")" == 'http://192.0.2.5:9090/ui' && "$(panel "${tmp_dir}/cfg-badv6.yaml")" == 'http://192.0.2.5:9090/ui' && "$(panel "${tmp_dir}/cfg-leadzero.yaml")" == 'http://127.0.0.1:9090/ui' && "$(read_secret "${tmp_dir}/cfg-sqdouble.yaml")" == "it's" ]] && bash -c 'source "$1"; reject_variant_keys "$2"' _ "$harness" "${tmp_dir}/cfg-sqdouble.yaml" 2>/dev/null; then ok 'panel host校验/前导零端口/单引号双写不误拦'; else bad '审计补修回归异常'; fi
+if [[ "$(panel "${tmp_dir}/cfg-bigport.yaml")" == 'http://192.0.2.5:9090/ui' && "$(panel "${tmp_dir}/cfg-numhost.yaml")" == 'http://192.0.2.5:9092/ui' && "$(panel "${tmp_dir}/cfg-zone.yaml")" == 'http://192.0.2.5:9090/ui' ]]; then ok 'panel_url 越界/纯数字host/zone id 回退'; else bad 'panel_url 扩围回退异常'; fi
+if [[ "$(panel "${tmp_dir}/cfg-barev6.yaml")" == 'http://[::1]:9090/ui' && "$(panel "${tmp_dir}/cfg-barewild.yaml")" == 'http://192.0.2.5:9090/ui' && "$(panel "${tmp_dir}/cfg-emptyport.yaml")" == 'http://127.0.0.1:9090/ui' && "$(panel "${tmp_dir}/cfg-badport.yaml")" == 'http://127.0.0.1:9090/ui' ]]; then ok 'panel_url 非法地址回退默认端口'; else bad 'panel_url 非法地址异常'; fi
 
 # 运行锁（flock 模式）：互斥 / 伪造环境变量 / 符号链接预埋
 lockhome="${tmp_dir}/lockhome"
