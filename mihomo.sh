@@ -3,7 +3,7 @@
 # --------------------------------------------------
 # name   : mihomo.sh
 # desc   : mihomo 内核与订阅配置的交互式管理脚本
-# date   : 2026-12-26 12:02:34
+# date   : 2026-12-26 14:57:44
 # author : ChatGPT JK789
 # ver    : 2.6.42
 # --------------------------------------------------
@@ -366,6 +366,17 @@ escape_yaml_dq() {
     v=${v//$'\v'/\\v}
     v=${v//$'\a'/\\a}
     v=${v//$'\e'/\\e}
+    # 其余控制字符与 DEL 裸写是非法 YAML，逐字节转 \xHH（LC_ALL=C 按字节走，UTF-8 多字节不受影响）
+    local LC_ALL=C i ch code out=""
+    for (( i = 0; i < ${#v}; i++ )); do
+        ch="${v:i:1}"
+        printf -v code '%d' "'$ch"
+        if (( code < 32 || code == 127 )); then
+            printf -v ch '\\x%02x' "$code"
+        fi
+        out+="$ch"
+    done
+    v="$out"
     printf '%s' "$v"
 }
 
@@ -1618,6 +1629,10 @@ reject_variant_keys() { # $1=配置文件
         log_error "配置里 secret 是块标量写法，脚本无法安全处理，请改成 secret: \"值\" 后重试"
         return 1
     fi
+    if grep -Eq '^secret:[[:space:]]*"([^"\\]|\\.)*$' "$f" || grep -Eq "^secret:[[:space:]]*'([^']|'')*$" "$f" || grep -Eq '^secret:[[:space:]]*"([^"\\]|\\.)*"[[:space:]]*[^[:space:]#]' "$f" || grep -Eq "^secret:[[:space:]]*'([^']|'')*'[[:space:]]*[^[:space:]#]" "$f"; then
+        log_error "配置里 secret 引号未闭合或闭合后有垃圾，脚本无法安全处理，请改成 secret: \"值\" 后重试"
+        return 1
+    fi
     if grep -Eq '^secret:[[:space:]]*[&*!]' "$f"; then
         log_error "配置里 secret 是锚点/别名/标签写法，脚本无法安全处理，请改成 secret: \"值\" 后重试"
         return 1
@@ -1661,10 +1676,10 @@ read_controller_secret() { # $1=配置文件
             c = substr(v, 1, 1)
             if (c == "\"") {
                 # 双引号：逐字解析转义，取到未转义的结束引号为止，行尾注释丢弃
-                out = ""; i = 2; n = length(v)
+                out = ""; i = 2; n = length(v); closed = 0
                 while (i <= n) {
                     ch = substr(v, i, 1)
-                    if (ch == "\"") break
+                    if (ch == "\"") { closed = 1; break }
                     if (ch == "\\" && i < n) {
                         e = substr(v, i + 1, 1); i += 2
                         if (e == "n") out = out "\n"
@@ -1697,19 +1712,19 @@ read_controller_secret() { # $1=配置文件
                         out = out ch; i++
                     }
                 }
-                v = out
+                v = closed ? out : ""
             } else if (c == q) {
                 # 单引号：内部两个单引号表示一个单引号，其余字面
-                out = ""; i = 2; n = length(v)
+                out = ""; i = 2; n = length(v); closed = 0
                 while (i <= n) {
                     ch = substr(v, i, 1)
                     if (ch == q) {
                         if (substr(v, i + 1, 1) == q) { out = out q; i += 2; continue }
-                        break
+                        closed = 1; break
                     }
                     out = out ch; i++
                 }
-                v = out
+                v = closed ? out : ""
             } else {
                 # 不带引号：去掉行尾的 " #注释"
                 sub(/[[:space:]]+#.*$/, "", v)
@@ -1827,6 +1842,9 @@ controller_parts() {
     elif [[ "$addr" == \[*\] ]]; then
         host="${addr#\[}"
         host="${host%\]}"
+    elif [[ "$addr" == *:*:* ]]; then
+        # 裸 IPv6 无端口：整串作 host，端口默认
+        host="$addr"
     elif [[ "$addr" == *:* ]]; then
         host="${addr%%:*}"
         port="${addr##*:}"
@@ -1840,6 +1858,8 @@ panel_url() {
     local host port
     read -r host port <<<"$(controller_parts)"
 
+    # 纯数字 host 按仅端口处理
+    if [[ "$host" =~ ^[0-9]+$ ]]; then port="$host"; host="0.0.0.0"; fi
     case "$host" in
         ""|0.0.0.0|"::")
             [[ -n "$ipv4" ]] || detect_network_info
@@ -1847,6 +1867,13 @@ panel_url() {
             ;;
     esac
 
+    # 端口缺失/非法回退默认 9090（裸 IPv6、空端口、非数字端口）
+    [[ "$port" =~ ^[0-9]+$ ]] || port=9090
+    # 端口越界/host 带空格/zone id/IPv6 畸形：回退本机 IPv4:9090
+    if (( port < 1 || port > 65535 )) || [[ "$host" == *[[:space:]%]* ]] || { [[ "$host" == *:* ]] && [[ ! "$host" =~ ^[0-9A-Fa-f:.]+$ ]]; }; then
+        [[ -n "$ipv4" ]] || detect_network_info
+        host="${ipv4:-127.0.0.1}"; port=9090
+    fi
     # IPv6 主机在 URL 中必须带方括号，否则拼成 http://::1:9090/ui 打不开
     [[ "$host" == *:* ]] && host="[${host}]"
     printf 'http://%s:%s/ui' "$host" "$port"
