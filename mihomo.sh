@@ -3,7 +3,7 @@
 # --------------------------------------------------
 # name   : mihomo.sh
 # desc   : mihomo 内核与订阅配置的交互式管理脚本
-# date   : 2026-12-26 11:42:00
+# date   : 2026-12-26 11:51:36
 # author : ChatGPT JK789
 # ver    : 2.6.42
 # --------------------------------------------------
@@ -1618,6 +1618,10 @@ reject_variant_keys() { # $1=配置文件
         log_error "配置里 secret 是块标量写法，脚本无法安全处理，请改成 secret: \"值\" 后重试"
         return 1
     fi
+    if grep -Eq '^secret:[[:space:]]*[&*!]' "$f"; then
+        log_error "配置里 secret 是锚点/别名/标签写法，脚本无法安全处理，请改成 secret: \"值\" 后重试"
+        return 1
+    fi
     provider_keys=$(grep -Ec "^[[:space:]]{0,1}[\"${q}]?proxy-providers[\"${q}]?[[:space:]]*:" "$f" || true)
     if (( provider_keys > 1 )); then
         log_error "配置里有多个 proxy-providers 键，请手动删到只剩一个后重试"
@@ -1635,6 +1639,21 @@ read_controller_secret() { # $1=配置文件
     local q=$'\x27'
     awk -v q="$q" '
         function hexval(c) { return index("0123456789abcdef", tolower(c)) - 1 }
+        function bytechar(b) { return b < 128 ? sprintf("%c", b) : substr(BYTES, b - 127, 1) }
+        function utf8(cp) {
+            if (cp < 128) return bytechar(cp)
+            if (cp < 2048) return bytechar(192 + int(cp / 64)) bytechar(128 + cp % 64)
+            if (cp < 65536) return bytechar(224 + int(cp / 4096)) bytechar(128 + int(cp / 64) % 64) bytechar(128 + cp % 64)
+            return bytechar(240 + int(cp / 262144)) bytechar(128 + int(cp / 4096) % 64) bytechar(128 + int(cp / 64) % 64) bytechar(128 + cp % 64)
+        }
+        function hex4(t,   v, j, h) {
+            if (length(t) < 4) return -1
+            v = 0
+            for (j = 1; j <= 4; j++) { h = hexval(substr(t, j, 1)); if (h < 0) return -1; v = v * 16 + h }
+            return v
+        }
+        # BYTES 为 128-255 字节表：gawk 在 UTF-8 locale 下 sprintf("%c",b>=128) 会二次编码，查表取原始字节
+        BEGIN { BYTES = "\200\201\202\203\204\205\206\207\210\211\212\213\214\215\216\217\220\221\222\223\224\225\226\227\230\231\232\233\234\235\236\237\240\241\242\243\244\245\246\247\250\251\252\253\254\255\256\257\260\261\262\263\264\265\266\267\270\271\272\273\274\275\276\277\300\301\302\303\304\305\306\307\310\311\312\313\314\315\316\317\320\321\322\323\324\325\326\327\330\331\332\333\334\335\336\337\340\341\342\343\344\345\346\347\350\351\352\353\354\355\356\357\360\361\362\363\364\365\366\367\370\371\372\373\374\375\376\377" }
         /^secret:[[:space:]]*/ {
             v = $0
             sub(/^secret:[[:space:]]*/, "", v)
@@ -1656,10 +1675,22 @@ read_controller_secret() { # $1=配置文件
                         else if (e == "v") out = out "\013"
                         else if (e == "a") out = out "\007"
                         else if (e == "e") out = out "\033"
+                        else if (e == "0") out = out sprintf("%c", 0)
                         else if (e == "x" && i + 1 <= n) {
                             h1 = hexval(substr(v, i, 1)); h2 = hexval(substr(v, i + 1, 1))
-                            if (h1 >= 0 && h2 >= 0) { out = out sprintf("%c", h1 * 16 + h2); i += 2 }
+                            if (h1 >= 0 && h2 >= 0) { out = out bytechar(h1 * 16 + h2); i += 2 }
                             else out = out "x"
+                        }
+                        else if (e == "u") {
+                            cp = hex4(substr(v, i, 4))
+                            if (cp >= 0) {
+                                i += 4
+                                if (cp >= 55296 && cp <= 56319 && substr(v, i, 2) == "\\u") {
+                                    lo = hex4(substr(v, i + 2, 4))
+                                    if (lo >= 56320 && lo <= 57343) { cp = 65536 + (cp - 55296) * 1024 + (lo - 56320); i += 6 }
+                                }
+                                out = out utf8(cp)
+                            } else out = out "u"
                         }
                         else out = out e
                     } else {

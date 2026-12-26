@@ -674,6 +674,33 @@ if [[ "$(read_secret "${tmp_dir}/cfg-hash.yaml")" == 'abc#def' ]]; then ok '无�
 printf '%s\n' 'secret: "a\x41b"' >"${tmp_dir}/cfg-hex.yaml"
 if [[ "$(read_secret "${tmp_dir}/cfg-hex.yaml")" == 'aAb' ]]; then ok '双引号密钥 \x 转义读回'; else bad '双引号密钥 \x 转义读回异常'; fi
 
+# 锚点/别名/标签形态 secret：拦下报错且不改文件，不能把 &a/!!str 当密钥本身
+anchor_secret_ok=1
+for anchor_form in 'secret: &a FakeKey123' 'secret: *a' 'secret: !!str FakeKey123' 'secret: !mytag FakeKey123' 'secret: &a "FakeKey123"' 'secret: &a' 'secret: !!str'; do
+    printf '%s\n' "$anchor_form" >"${tmp_dir}/cfg-anchor.yaml"
+    bash -c 'source "$1"; reject_variant_keys "$2"' _ "$harness" "${tmp_dir}/cfg-anchor.yaml" 2>/dev/null && anchor_secret_ok=0
+    bash -c 'source "$1"; ensure_controller_secret "$2" "$3" >/dev/null' _ "$harness" "${tmp_dir}/cfg-anchor.yaml" 'NewKey456' 2>/dev/null && anchor_secret_ok=0
+    [[ "$(cat "${tmp_dir}/cfg-anchor.yaml")" == "$anchor_form" ]] || anchor_secret_ok=0
+done
+printf 'secret: abc&def\n' >"${tmp_dir}/cfg-amp.yaml"
+[[ "$(read_secret "${tmp_dir}/cfg-amp.yaml")" == 'abc&def' ]] || anchor_secret_ok=0
+printf 'secret: a*b!c\n' >"${tmp_dir}/cfg-star.yaml"
+[[ "$(read_secret "${tmp_dir}/cfg-star.yaml")" == 'a*b!c' ]] || anchor_secret_ok=0
+if (( anchor_secret_ok )); then ok 'secret 锚点/别名/标签形态被拦下且不改文件，值内 &*! 不误拦'; else bad 'secret 锚点/别名/标签形态未拦下或误拦'; fi
+
+# 双引号密钥 \uXXXX 解码：与 \xHH 共存、中文、代理对、非法序列不吞字、\0 为 NUL 字节
+printf '%s\n' 'secret: "a\u0041b"' >"${tmp_dir}/cfg-uni.yaml"
+if [[ "$(read_secret "${tmp_dir}/cfg-uni.yaml")" == 'aAb' ]]; then ok '双引号密钥 \u 转义读回'; else bad '双引号密钥 \u 转义读回异常'; fi
+printf '%s\n' 'secret: "x\x42\u4e2d"' >"${tmp_dir}/cfg-uni2.yaml"
+if [[ "$(read_secret "${tmp_dir}/cfg-uni2.yaml")" == 'xB中' ]]; then ok '双引号密钥 \x 与 \u 共存读回'; else bad '双引号密钥 \x 与 \u 共存读回异常'; fi
+printf '%s\n' 'secret: "\uD83D\uDE00"' >"${tmp_dir}/cfg-uni3.yaml"
+if [[ "$(read_secret "${tmp_dir}/cfg-uni3.yaml")" == '😀' ]]; then ok '双引号密钥 \u 代理对读回'; else bad '双引号密钥 \u 代理对读回异常'; fi
+printf '%s\n' 'secret: "a\u00zzb"' >"${tmp_dir}/cfg-uni4.yaml"
+if [[ "$(read_secret "${tmp_dir}/cfg-uni4.yaml")" == 'au00zzb' ]]; then ok '双引号密钥非法 \u 不吞字'; else bad '双引号密钥非法 \u 处理异常'; fi
+printf '%s\n' 'secret: "a\0b"' >"${tmp_dir}/cfg-nul.yaml"
+bash -c 'source "$1"; read_controller_secret "$2"' _ "$harness" "${tmp_dir}/cfg-nul.yaml" >"${tmp_dir}/nul.out"
+if [[ "$(od -An -tx1 "${tmp_dir}/nul.out" | tr -d ' \n')" == '610062' ]]; then ok '双引号密钥 \0 读回 NUL 字节'; else bad '双引号密钥 \0 读回异常'; fi
+
 # escape_yaml_dq：控制字符与引号/反斜杠完整转义
 escape_out="$(bash -c 'source "$1"; escape_yaml_dq "$2"' _ "$harness" "$(printf 'a\tb\nc"d\\e')")"
 if [[ "$escape_out" == 'a\tb\nc\"d\\e' ]]; then ok 'escape_yaml_dq 转义 tab/换行/引号/反斜杠'; else bad 'escape_yaml_dq 转义异常'; fi
