@@ -3,9 +3,9 @@
 # --------------------------------------------------
 # name   : mihomo.sh
 # desc   : mihomo 内核与订阅配置的交互式管理脚本
-# date   : 2026-12-21 11:09:51
+# date   : 2026-12-26 11:42:00
 # author : ChatGPT JK789
-# ver    : 2.6.41
+# ver    : 2.6.42
 # --------------------------------------------------
 
 # 与 install.sh 共用同名函数，改动同步两份；脚本固定取 main，内核通道独立
@@ -31,7 +31,7 @@ if (( EUID != 0 )); then
 fi
 
 # 声明当前脚本版本，必须与文件头 ver 完全一致。
-readonly SCRIPT_VERSION="2.6.41"
+readonly SCRIPT_VERSION="2.6.42"
 
 # 收紧新建文件的默认权限：配置与临时文件只允许属主访问。
 umask 077
@@ -1614,7 +1614,7 @@ reject_variant_keys() { # $1=配置文件
         log_error "配置里 secret 键写法不规范（带空格/引号/缩进），脚本无法安全处理，请改成顶格 secret: 后重试"
         return 1
     fi
-    if grep -Eq '^secret:[[:space:]]*[|>][+-]?[[:space:]]*(#.*)?$' "$f"; then
+    if grep -Eq '^secret:[[:space:]]*[|>]([+-][0-9]?|[0-9][+-]?)?[[:space:]]*(#.*)?$' "$f"; then
         log_error "配置里 secret 是块标量写法，脚本无法安全处理，请改成 secret: \"值\" 后重试"
         return 1
     fi
@@ -1682,7 +1682,7 @@ read_controller_secret() { # $1=配置文件
             } else {
                 # 不带引号：去掉行尾的 " #注释"
                 sub(/[[:space:]]+#.*$/, "", v)
-                if (v ~ /^#/) v = ""
+                if (v ~ /^#/ || v == "null" || v == "Null" || v == "NULL" || v == "~") v = ""
             }
             if (v != "") printf "%s", v
             exit
@@ -1728,7 +1728,8 @@ ensure_controller_secret() { # $1=配置文件 $2=沿用旧密钥（可选），
                     v = lines[i]
                     sub(/^secret:[[:space:]]*/, "", v)
                     sub(/[[:space:]]+$/, "", v)
-                    if (v == "" || v == "\"\"" || v == q q) s_empty = 1
+                    sub(/[[:space:]]+#.*$/, "", v)
+                    if (v ~ /^#/ || v == "" || v == "\"\"" || v == q q || v == "null" || v == "Null" || v == "NULL" || v == "~") s_empty = 1
                 }
                 if (c_idx == 0 && lines[i] ~ /^external-controller:/) c_idx = i
             }
@@ -1792,6 +1793,9 @@ controller_parts() {
         host="${addr#\[}"
         host="${host%%\]*}"
         port="${addr##*:}"
+    elif [[ "$addr" == \[*\] ]]; then
+        host="${addr#\[}"
+        host="${host%\]}"
     elif [[ "$addr" == *:* ]]; then
         host="${addr%%:*}"
         port="${addr##*:}"
