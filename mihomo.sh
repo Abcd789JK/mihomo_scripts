@@ -3,7 +3,7 @@
 # --------------------------------------------------
 # name   : mihomo.sh
 # desc   : mihomo 内核与订阅配置的交互式管理脚本
-# date   : 2026-12-26 11:51:36
+# date   : 2026-12-26 12:02:34
 # author : ChatGPT JK789
 # ver    : 2.6.42
 # --------------------------------------------------
@@ -1639,7 +1639,7 @@ read_controller_secret() { # $1=配置文件
     local q=$'\x27'
     awk -v q="$q" '
         function hexval(c) { return index("0123456789abcdef", tolower(c)) - 1 }
-        function bytechar(b) { return b < 128 ? sprintf("%c", b) : substr(BYTES, b - 127, 1) }
+        function bytechar(b) { return b == 0 ? "" : (b < 128 ? sprintf("%c", b) : substr(BYTES, b - 127, 1)) } # NUL 解码为空：BusyBox awk 不输出、bash 存不了
         function utf8(cp) {
             if (cp < 128) return bytechar(cp)
             if (cp < 2048) return bytechar(192 + int(cp / 64)) bytechar(128 + cp % 64)
@@ -1675,7 +1675,7 @@ read_controller_secret() { # $1=配置文件
                         else if (e == "v") out = out "\013"
                         else if (e == "a") out = out "\007"
                         else if (e == "e") out = out "\033"
-                        else if (e == "0") out = out sprintf("%c", 0)
+                        else if (e == "0") out = out "" # \0 同上解码为空
                         else if (e == "x" && i + 1 <= n) {
                             h1 = hexval(substr(v, i, 1)); h2 = hexval(substr(v, i + 1, 1))
                             if (h1 >= 0 && h2 >= 0) { out = out bytechar(h1 * 16 + h2); i += 2 }
