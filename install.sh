@@ -3,7 +3,7 @@
 # --------------------------------------------------
 # name   : install.sh
 # desc   : 一键安装 mihomo 内核、系统服务与管理面板并生成订阅配置
-# date   : 2026-12-26 14:57:44
+# date   : 2026-12-26 15:02:50
 # author : ChatGPT JK789
 # ver    : 2.6.42
 # --------------------------------------------------
@@ -2437,7 +2437,7 @@ reject_variant_keys() { # $1=配置文件
         log_error "配置里 secret 是块标量写法，脚本无法安全处理，请改成 secret: \"值\" 后重试"
         return 1
     fi
-    if grep -Eq '^secret:[[:space:]]*"([^"\\]|\\.)*$' "$f" || grep -Eq "^secret:[[:space:]]*'([^']|'')*$" "$f" || grep -Eq '^secret:[[:space:]]*"([^"\\]|\\.)*"[[:space:]]*[^[:space:]#]' "$f" || grep -Eq "^secret:[[:space:]]*'([^']|'')*'[[:space:]]*[^[:space:]#]" "$f"; then
+    if grep -Eq '^secret:[[:space:]]*"([^"\\]|\\.)*$' "$f" || grep -Eq '^secret:[[:space:]]*"([^"\\]|\\.)*"[[:space:]]*[^[:space:]#]' "$f" || awk '/^secret:[[:space:]]*'"'"'/ { v=$0; sub(/^secret:[[:space:]]*'"'"'/,"",v); n=length(v); i=1; closed=0; while(i<=n){ if(substr(v,i,1)=="'"'"'"){ if(substr(v,i+1,1)=="'"'"'"){i+=2;continue} closed=i; break } i++ } if(!closed){bad=1; exit} rest=substr(v,closed+1); sub(/^[[:space:]]+/,"",rest); if(rest!="" && substr(rest,1,1)!="#") bad=1; exit } END{exit !bad}' "$f"; then
         log_error "配置里 secret 引号未闭合或闭合后有垃圾，脚本无法安全处理，请改成 secret: \"值\" 后重试"
         return 1
     fi
@@ -2658,6 +2658,8 @@ controller_parts() {
         port="${addr##*:}"
     fi
 
+    # host 带空格无法用空格分隔传递，标记非法由 panel_url 回退
+    [[ "$host" == *[[:space:]]* ]] && { host='!'; port=9090; }
     printf '%s %s' "${host:-0.0.0.0}" "$port"
 }
 
@@ -2678,13 +2680,13 @@ panel_url() {
     # 端口缺失/非法回退默认 9090（裸 IPv6、空端口、非数字端口）
     [[ "$port" =~ ^[0-9]+$ ]] || port=9090
     # 端口越界/host 带空格/zone id/IPv6 畸形：回退本机 IPv4:9090
-    if (( port < 1 || port > 65535 )) || [[ "$host" == *[[:space:]%]* ]] || { [[ "$host" == *:* ]] && [[ ! "$host" =~ ^[0-9A-Fa-f:.]+$ ]]; }; then
+    if (( 10#$port < 1 || 10#$port > 65535 )) || [[ "$host" == *[[:space:]%]* ]] || { [[ "$host" == *:* ]] && [[ ! "$host" =~ ^([0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}$ || "$host" != *::* && "$host" != *:*:*:*:*:*:*:* ]]; } || { [[ "$host" != *:* ]] && [[ ! "$host" =~ ^[A-Za-z0-9._-]+$ ]]; }; then
         [[ -n "$ipv4" ]] || detect_network_info
         host="${ipv4:-127.0.0.1}"; port=9090
     fi
     # IPv6 主机在 URL 中必须带方括号，否则拼成 http://::1:9090/ui 打不开
     [[ "$host" == *:* ]] && host="[${host}]"
-    printf 'http://%s:%s/ui' "$host" "$port"
+    printf 'http://%s:%s/ui' "$host" "$((10#$port))"
 }
 
 # 抽 proxy-providers 段体（不含段头）

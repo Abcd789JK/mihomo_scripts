@@ -748,6 +748,12 @@ printf 'external-controller: 127.0.0.1:abc\n' >"${tmp_dir}/cfg-badport.yaml"
 printf 'external-controller: 127.0.0.1:99999\n' >"${tmp_dir}/cfg-bigport.yaml"
 printf 'external-controller: 9092\n' >"${tmp_dir}/cfg-numhost.yaml"
 printf 'external-controller: [fe80::1%%eth0]:9090\n' >"${tmp_dir}/cfg-zone.yaml"
+printf 'external-controller: ho st:9090\n' >"${tmp_dir}/cfg-spacehost.yaml"
+printf 'external-controller: host_name!:9090\n' >"${tmp_dir}/cfg-badhost.yaml"
+printf 'external-controller: [a:b:c]:9090\n' >"${tmp_dir}/cfg-badv6.yaml"
+printf 'external-controller: 127.0.0.1:09090\n' >"${tmp_dir}/cfg-leadzero.yaml"
+printf '%s\n' "secret: 'it''s'" >"${tmp_dir}/cfg-sqdouble.yaml"
+if [[ "$(panel "${tmp_dir}/cfg-spacehost.yaml")" == 'http://192.0.2.5:9090/ui' && "$(panel "${tmp_dir}/cfg-badhost.yaml")" == 'http://192.0.2.5:9090/ui' && "$(panel "${tmp_dir}/cfg-badv6.yaml")" == 'http://192.0.2.5:9090/ui' && "$(panel "${tmp_dir}/cfg-leadzero.yaml")" == 'http://127.0.0.1:9090/ui' && "$(read_secret "${tmp_dir}/cfg-sqdouble.yaml")" == "it's" ]] && bash -c 'source "$1"; reject_variant_keys "$2"' _ "$harness" "${tmp_dir}/cfg-sqdouble.yaml" 2>/dev/null; then ok 'panel host校验/前导零端口/单引号双写不误拦'; else bad '审计补修回归异常'; fi
 if [[ "$(panel "${tmp_dir}/cfg-bigport.yaml")" == 'http://192.0.2.5:9090/ui' && "$(panel "${tmp_dir}/cfg-numhost.yaml")" == 'http://192.0.2.5:9092/ui' && "$(panel "${tmp_dir}/cfg-zone.yaml")" == 'http://192.0.2.5:9090/ui' ]]; then ok 'panel_url 越界/纯数字host/zone id 回退'; else bad 'panel_url 扩围回退异常'; fi
 if [[ "$(panel "${tmp_dir}/cfg-barev6.yaml")" == 'http://[::1]:9090/ui' && "$(panel "${tmp_dir}/cfg-barewild.yaml")" == 'http://192.0.2.5:9090/ui' && "$(panel "${tmp_dir}/cfg-emptyport.yaml")" == 'http://127.0.0.1:9090/ui' && "$(panel "${tmp_dir}/cfg-badport.yaml")" == 'http://127.0.0.1:9090/ui' ]]; then ok 'panel_url 非法地址回退默认端口'; else bad 'panel_url 非法地址异常'; fi
 
