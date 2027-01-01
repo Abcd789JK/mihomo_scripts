@@ -26,7 +26,7 @@ PVE / LXC 容器要先给容器直通 TUN，步骤和截图见 [pve-tun.md](./pv
 
 两件事先分清：脚本和配套文件固定从 `main` 分支取，没有脚本通道切换；内核有 `stable` / `alpha` 两条通道，跟脚本来源没关系。每次改了什么看 [CHANGELOG.md](./CHANGELOG.md)。
 
-**目录**：[主要功能](#主要功能) · [系统要求](#系统要求) · [安装](#安装) · [覆盖安装与卸载](#覆盖安装与卸载) · [管理菜单](#管理菜单) · [配置](#配置) · [内核通道](#内核通道) · [系统配置](#系统配置) · [常见问题](#常见问题) · [安全说明](#安全说明)
+**目录**：[主要功能](#主要功能) · [系统要求](#系统要求) · [安装](#安装) · [覆盖安装与卸载](#覆盖安装与卸载) · [管理菜单](#管理菜单) · [配置](#配置) · [内核通道](#内核通道) · [系统配置](#系统配置) · [配套教程](#配套教程) · [常见问题](#常见问题) · [安全说明](#安全说明)
 
 ## 主要功能
 
@@ -36,7 +36,7 @@ PVE / LXC 容器要先给容器直通 TUN，步骤和截图见 [pve-tun.md](./pv
 - 内核双通道：`stable` 正式版、`alpha` 测试版。
 - 国内网络受限时，脚本和内核改走镜像与备用地址。
 
-仓库文件：`install.sh` 安装器、`mihomo.sh` 管理菜单、`config.yaml` 默认配置模板（不含订阅）、`mihomo.service` / `mihomo.openrc` 服务文件、`pve-tun.md` 教程、`tests/smoke.sh` 自检、`CHANGELOG.md` 更新日志、`LICENSE` 协议、`.github/` 工作流与模板。CI 跑 smoke 和 ShellCheck，推送 main 且版本号升高时自动发 Release。
+仓库文件：`install.sh` 安装器、`mihomo.sh` 管理菜单、`config.yaml` 默认配置模板（不含订阅）、`mihomo.service` / `mihomo.openrc` 服务文件、`pve-tun.md` TUN 直通教程、`Tutorial/` 配套教程、`tests/smoke.sh` 自检、`CHANGELOG.md` 更新日志、`LICENSE` 协议、`.github/` 工作流与模板。CI 跑 smoke 和 ShellCheck，推送 main 且版本号升高时自动发 Release。
 
 装完的运行时文件：
 
@@ -407,6 +407,17 @@ systemctl enable --now sshd
 </details>
 
 改的是 `sshd_config` 全局登录策略。只在受控内网开，用完建议改回密钥登录（`PermitRootLogin prohibit-password`）。
+
+## 配套教程
+
+装 mihomo 前后常一起用到的几篇，放在 `Tutorial/`：
+
+- [Linux 系统安装 AdGuardHome](Tutorial/Linux%20%E7%B3%BB%E7%BB%9F%E5%AE%89%E8%A3%85%20AdGuardHome%20%E6%95%99%E7%A8%8B.md)
+- [Linux 系统安装 SNMP](Tutorial/Linux%20%E7%B3%BB%E7%BB%9F%E5%AE%89%E8%A3%85%20SNMP%20%E6%95%99%E7%A8%8B.md)
+- [Proxmox VE 系统换源](Tutorial/Proxmox%20VE%20%E7%B3%BB%E7%BB%9F%E6%8D%A2%E6%BA%90%E6%95%99%E7%A8%8B.md)
+- [Proxmox VE 系统直通硬件](Tutorial/Proxmox%20VE%20%E7%B3%BB%E7%BB%9F%E7%9B%B4%E9%80%9A%E7%A1%AC%E4%BB%B6%E6%95%99%E7%A8%8B.md)
+
+PVE / LXC 给容器直通 TUN 的步骤在 [pve-tun.md](./pve-tun.md)。
 
 ## 常见问题
 
